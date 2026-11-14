@@ -135,6 +135,7 @@ def rebuild(text: str, toc: list[dict] | None = None) -> tuple[list[dict], str, 
     body, _ = text_cleaner.repair_open_brackets(body)
     body, _ = text_cleaner.join_josa_paragraphs(body)      # '…‘큰생각'' ⏎⏎ '을 만나게' (2천년의강의)
     body, _ = text_cleaner.space_glued_marks(body)          # '당신은2000년'·'진정한‘큰생각''
+    body, _ = text_cleaner.polish_text(body)                # 빠진 마침표·'할 수있다'·'<손자병법)' (2026-11-14)
     # 붙어 쓴 한글 띄어쓰기(R-17) — 옛 결과는 이 단계 전에 만들어졌다('책을읽기'). 제목 줄은 차례 글자 그대로
     body = text_cleaner.keep_headings(lambda t: text_cleaner.spacing.fix_spacing(t)[0], body)
     body = (toc_headings.space_headings(body) if entries else body.strip()) + "\n"
