@@ -46,6 +46,21 @@ def test_count_and_missing_file(tmp_path):
     assert user_typos.count("흘륨 흘륨 훌륭", "흘륨") == 2
 
 
+def test_real_dictionary_keeps_normal_words():
+    """실제 사전(engine/user_typos.tsv)이 정상 낱말 속 부분 일치로 글을 망가뜨리지 않는지.
+    2026-11-14·15 판독 원문 131권 실측으로 지우거나 좁힌 항목의 피해 사례다 — 같은 꼴을 다시 등록하면 걸린다."""
+    keep = [
+        "유지해야 한다", "의지해 걷는다", "마키아벨리의 군주론",          # 지해→지혜, 벨리→밸리
+        "기존제품과 기존제도", "햇빛을 받으며 빛이 났다", "오롯이 남았다",
+        "헤로도토스의 역사", "환난 속에서", "몸에 배게 한다", "남에게 속지 마라",
+        "영원이라고 보아도", "이런 전언은", "사람들과 교유하라", "페기는 말했다",
+        "공부체력과 심부체온", "계단게임", "역전게임", "야구메이저리그", "손사래를 쳤다",
+        "브래트랜드에게", "그대신리더들은", "까지헤아려", "현제품의 취약점",
+    ]
+    for s in keep:
+        assert user_typos.apply(s) == (s, 0), s
+
+
 def test_file_is_plain_tsv(tmp_path):
     p = tmp_path / "user_typos.tsv"
     user_typos.add([("바껄", "바꿀")], p)
