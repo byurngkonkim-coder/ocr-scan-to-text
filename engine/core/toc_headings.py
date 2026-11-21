@@ -77,7 +77,7 @@ def split_toc_line(line: str) -> list[str]:
         m = _TRAIL_LABEL_RE.match(r)
         rows += [m.group(1), m.group(2)] if m and re.search(r'\d\s*$', m.group(1)) else [r]
     return [r for r in rows if r]
-_PLACEHOLDER_RE = re.compile(r'^\[[^\]]*\]$|^[─━\-=\s]*비텍스트\s*영역')
+_PLACEHOLDER_RE = re.compile(r'^\[[^\]\n]*\]$|^[─━\-=\s]*비텍스트\s*영역')
 _FULLWIDTH_PAREN = str.maketrans("（）", "()")     # 텍스트층 PDF 의 전각 괄호('（금요일 저녁）-53')
 
 
