@@ -293,12 +293,13 @@ _info_cache: dict[tuple, tuple[int | None, str]] = {}
 
 
 def _file_kind(path: Path) -> tuple[int | None, str]:
-    """(쪽수, 종류). 파일당 약 1초 — (경로, 수정시각, 크기)로 캐시한다."""
+    """(쪽수, 종류) — (경로, 수정시각, 크기)로 캐시한다.
+    PDF 는 쪽수만 센다. 스캔·디지털 판정(책 전체 글자 분석, 권당 0.2~2초)은 처리할 때 한다 —
+    목록에서 하면 533권 폴더의 첫 목록이 몇 분 걸렸다(2026-11-11)."""
     st = path.stat()
     key = (str(path), st.st_mtime, st.st_size)
     if key in _info_cache:
         return _info_cache[key]
-    from core import pdf_text_layer
     if path.suffix.lower() == ".txt":
         res = (None, "텍스트(정제만)")
     elif path.suffix.lower() != ".pdf":
@@ -308,16 +309,12 @@ def _file_kind(path: Path) -> tuple[int | None, str]:
         except Exception:
             res = (None, "이미지")
     else:
-        info = pdf_text_layer.analyze(path) if pdf_text_layer.is_available() else None
-        if info is None:
-            res = (None, "스캔")
-        elif info.is_digital:
-            bad = len(info.garbled_pages)
-            res = (info.total_pages, f"디지털(깨진 쪽 {bad})" if bad else "디지털")
-        elif info.garbled_pages:
-            res = (info.total_pages, "글자 깨짐 → 전체 OCR")
-        else:
-            res = (info.total_pages, "스캔")
+        try:
+            import pymupdf
+            with pymupdf.open(path) as doc:
+                res = (doc.page_count, "PDF")
+        except Exception:   # 열 수 없는 PDF 도 목록에는 보인다 — 처리 때 사유가 드러난다
+            res = (None, "PDF")
     _info_cache[key] = res
     return res
 

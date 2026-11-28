@@ -246,6 +246,26 @@ def test_list_inputs_includes_txt_for_cleanup_only(monkeypatch, tmp_path):
     assert [(r["name"], r["kind"]) for r in rows] == [("책C.txt", "텍스트(정제만)")]
 
 
+def test_list_inputs_counts_pdf_pages_without_text_analysis(monkeypatch, tmp_path):
+    # 목록은 쪽수만 센다 — 책 전체 글자 분석은 처리할 때 한다(533권 폴더의 첫 목록이 몇 분 걸렸다, 2026-11-11)
+    import pymupdf
+    inp = tmp_path / "in"
+    inp.mkdir()
+    doc = pymupdf.open()
+    doc.new_page()
+    doc.new_page()
+    doc.save(inp / "책.pdf")
+    doc.close()
+
+    def boom(*a, **k):
+        raise AssertionError("목록에서 글자 분석을 부르면 안 된다")
+
+    monkeypatch.setattr("core.pdf_text_layer.analyze", boom)
+    monkeypatch.setattr(br, "_done_names", lambda d: (set(), []))
+    rows = br.list_inputs(tmp_path, inp)
+    assert [(r["name"], r["pages"], r["kind"]) for r in rows] == [("책.pdf", 2, "PDF")]
+
+
 def test_list_inputs_uses_chosen_folder(monkeypatch, tmp_path):
     default, chosen = tmp_path / "default", tmp_path / "chosen"
     default.mkdir()

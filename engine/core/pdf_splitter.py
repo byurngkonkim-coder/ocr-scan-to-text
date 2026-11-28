@@ -54,20 +54,66 @@ def _require_pdf2image(pdf_path: Path) -> None:
         raise FileNotFoundError(f"PDF 파일을 찾을 수 없습니다: {pdf_path}")
 
 
+# 색인(xref)이 깨져 poppler 가 못 읽는 PDF → PyMuPDF 로 만든 임시 복구 사본. 원본은 그대로 둔다.
+# '아주작은습관의힘' 이 쪽수조차 못 읽어 실패였다(2026-11-11) — 복구 사본은 347쪽 모두 읽힌다
+_fixed: dict[str, Path] = {}
+_fix_dir: Path | None = None
+
+
+def _repair(pdf_path: Path) -> Path:
+    """복구 사본 경로. 복구할 수 없으면 예외."""
+    global _fix_dir
+    import pymupdf
+    if _fix_dir is None:
+        import atexit, shutil, tempfile
+        _fix_dir = Path(tempfile.mkdtemp(prefix="ocr_pdf_repair_"))
+        atexit.register(shutil.rmtree, _fix_dir, ignore_errors=True)
+    out = _fix_dir / f"{len(_fixed)}_{pdf_path.name}"
+    with pymupdf.open(pdf_path) as doc:
+        # 덜 복사된 파일은 복구해도 뒤쪽이 '내용 없는 쪽'으로만 남는다(347쪽 중 246~347쪽) —
+        # 그대로 처리하면 그만큼 빠진 결과가 '완료'가 된다. 빈 면지 한두 장은 넘긴다
+        hollow = [i + 1 for i in range(doc.page_count) if not doc[i].get_contents()]
+        if len(hollow) > 2:
+            raise ValueError(
+                f"PDF 파일이 손상되어 {doc.page_count}쪽 중 {len(hollow)}쪽"
+                f"({hollow[0]}~{hollow[-1]}쪽 사이)의 내용이 없습니다. "
+                "파일이 끝까지 복사·내려받기되지 않은 것으로 보입니다 — 원본을 다시 받아 넣어 주세요.")
+        doc.save(out, garbage=1)
+    return out
+
+
+def _source(pdf_path: Path) -> Path:
+    """그릴 때 쓸 경로 — count_pages 가 복구 사본을 만들었으면 그 사본."""
+    return _fixed.get(str(pdf_path), pdf_path)
+
+
 def count_pages(pdf_path: str | Path, poppler_path: str | None = None) -> int:
-    """렌더링 없이 PDF 총 페이지 수만 조회 (메모리·시간 거의 0)."""
+    """렌더링 없이 PDF 총 페이지 수만 조회 (메모리·시간 거의 0).
+    poppler 가 못 읽는 PDF 는 복구 사본을 만들어 다시 센다(이후 그리기도 그 사본으로)."""
     pdf_path = Path(pdf_path)
     _require_pdf2image(pdf_path)
+    kw = _poppler_kwargs(poppler_path)
     try:
-        info = pdfinfo_from_path(str(pdf_path), **_poppler_kwargs(poppler_path))
+        try:
+            info = pdfinfo_from_path(str(pdf_path), **kw)
+            _fixed.pop(str(pdf_path), None)      # 같은 자리에 멀쩡한 파일이 다시 놓였으면 원본을 쓴다
+        except PDFPageCountError as e:
+            try:
+                fixed = _fixed.get(str(pdf_path)) or _repair(pdf_path)
+                info = pdfinfo_from_path(str(fixed), **kw)
+            except (PDFInfoNotInstalledError, ValueError):   # ValueError — _repair 의 '내용 없는 쪽' 안내
+                raise
+            except Exception:
+                raise ValueError(f"PDF 페이지 수를 읽을 수 없습니다: {e}")
+            if str(pdf_path) not in _fixed:
+                print(f"[pdf_splitter] 색인이 깨진 PDF — 임시 복구 사본으로 읽습니다: {pdf_path.name}")
+            _fixed[str(pdf_path)] = fixed
         return int(info.get("Pages", 0))
     except PDFInfoNotInstalledError:
         raise RuntimeError(
             "Poppler가 설치되어 있지 않거나 PATH에 없습니다.\n"
             "https://github.com/oschwartz10612/poppler-windows/releases"
         )
-    except PDFPageCountError as e:
-        raise ValueError(f"PDF 페이지 수를 읽을 수 없습니다: {e}")
 
 
 def split_pdf(
@@ -82,8 +128,9 @@ def split_pdf(
     pdf_path = Path(pdf_path)
     _require_pdf2image(pdf_path)
     kwargs = {"dpi": dpi, **_poppler_kwargs(poppler_path)}
+    count_pages(pdf_path, poppler_path)      # 못 읽는 PDF 면 여기서 복구 사본이 생긴다
     try:
-        return convert_from_path(str(pdf_path), **kwargs)
+        return convert_from_path(str(_source(pdf_path)), **kwargs)
     except PDFInfoNotInstalledError:
         raise RuntimeError(
             "Poppler가 설치되어 있지 않거나 PATH에 없습니다.\n"
@@ -140,6 +187,7 @@ def iter_pdf_pages(
     kw = _poppler_kwargs(poppler_path)
 
     total = count_pages(pdf_path, poppler_path)
+    pdf_path = _source(pdf_path)
     last = total if last_page is None else min(last_page, total)
     batch_size = max(1, batch_size)
 

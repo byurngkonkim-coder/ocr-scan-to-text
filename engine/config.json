@@ -17,7 +17,10 @@
   "default_format": "txt",
   "confidence_threshold": 85.0,
   "auto_fallback": true,
+  "vision_max_ratio": 0.1,
+  "local_cleanup_engine": "rules",
   "auto_spellcheck": true,
+  "hanja_reading": true,
   "save_figures": false,
   "enable_cleanup": true,
   "cleanup_chunk_chars": 4000,
@@ -29,5 +32,6 @@
   "margin_top_ratio": 0.06,
   "margin_bottom_ratio": 0.06,
   "save_original_files": false,
-  "storage_path": ""
+  "storage_path": "",
+  "batch_input_dir": "C:\\Users\\bkkim\\Documents\\역량강화\\스캔서적"
 }

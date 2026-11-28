@@ -205,3 +205,73 @@ def test_16bit_and_transparent_images_keep_content(tmp_path):
     pa = tmp_path / "a.png"
     Image.new("RGBA", (10, 10), (0, 0, 0, 0)).save(pa)
     assert pdf_splitter.load_image(pa)[0].getpixel((0, 0)) == (255, 255, 255)   # 투명 → 흰 배경
+
+
+def test_broken_index_pdf_is_repaired_to_temp_copy(tmp_path, monkeypatch):
+    # 색인(xref)이 깨진 PDF 는 poppler 가 쪽수조차 못 읽어 '실패'였다(아주작은습관의힘, 2026-11-11).
+    # PyMuPDF 로 임시 복구 사본을 만들어 그것으로 세고 그린다 — 원본은 그대로 둔다
+    from pathlib import Path
+    import pymupdf
+    from core import pdf_splitter
+    from pdf2image.exceptions import PDFPageCountError
+    from PIL import Image
+    src = tmp_path / "책.pdf"
+    doc = pymupdf.open()
+    for _ in range(2):
+        doc.new_page().insert_text((72, 72), "body")
+    doc.save(src)
+    doc.close()
+    before = src.read_bytes()
+    drawn = []
+
+    def fake_info(path, **kw):
+        if Path(path) == src:
+            raise PDFPageCountError("Unable to get page count.")
+        return {"Pages": pymupdf.open(path).page_count}
+
+    def fake_convert(path, dpi, first_page, last_page, **kw):
+        drawn.append(Path(path))
+        return [Image.new("RGB", (10, 10)) for _ in range(first_page, last_page + 1)]
+
+    monkeypatch.setattr(pdf_splitter, "pdfinfo_from_path", fake_info)
+    monkeypatch.setattr(pdf_splitter, "convert_from_path", fake_convert)
+    assert pdf_splitter.count_pages(src) == 2
+    assert len(list(pdf_splitter.iter_pdf_pages(src))) == 2
+    assert drawn and src not in drawn          # 복구 사본으로 그렸다
+    assert src.read_bytes() == before          # 원본은 건드리지 않았다
+
+
+def test_half_copied_pdf_is_refused_instead_of_saving_blank_pages(tmp_path, monkeypatch):
+    # 덜 복사된 파일은 복구해도 뒤쪽이 내용 없는 쪽으로 남는다(아주작은습관의힘 347쪽 중 102쪽) —
+    # 그대로 처리하면 그만큼 빠진 결과가 '완료'가 된다
+    import pymupdf
+    from core import pdf_splitter
+    from pdf2image.exceptions import PDFPageCountError
+    src = tmp_path / "덜복사.pdf"
+    doc = pymupdf.open()
+    doc.new_page().insert_text((72, 72), "body")
+    for _ in range(5):
+        doc.new_page()
+    doc.save(src)
+    doc.close()
+
+    def fake_info(path, **kw):
+        raise PDFPageCountError("Unable to get page count.")
+
+    monkeypatch.setattr(pdf_splitter, "pdfinfo_from_path", fake_info)
+    with pytest.raises(ValueError, match="6쪽 중 5쪽"):
+        pdf_splitter.count_pages(src)
+
+
+def test_unrepairable_pdf_still_reports_page_count_error(tmp_path, monkeypatch):
+    from core import pdf_splitter
+    from pdf2image.exceptions import PDFPageCountError
+    src = tmp_path / "깨짐.pdf"
+    src.write_bytes(b"not a pdf")
+
+    def fake_info(path, **kw):
+        raise PDFPageCountError("Unable to get page count.")
+
+    monkeypatch.setattr(pdf_splitter, "pdfinfo_from_path", fake_info)
+    with pytest.raises(ValueError):
+        pdf_splitter.count_pages(src)
