@@ -296,11 +296,6 @@ def get_cleanup_chunk_chars() -> int:
         return 4000
 
 
-def get_remove_front_matter() -> bool:
-    """표제지·판권·차례 등 앞뒤 부속물까지 제거할지 여부. 기본 False(보존)."""
-    return bool(load().get("remove_front_matter", False))
-
-
 # ── 여백 마진 제거 필터 게터 ──────────────────────────────────────────────────
 
 # ② 일괄 작업은 시작할 때의 여백 설정으로 끝까지 간다 — ① 탭에서 처리 버튼을 누를 때마다 여백 설정이

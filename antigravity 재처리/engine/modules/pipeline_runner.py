@@ -7,9 +7,8 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from pathlib import Path
-import sys
 import time
 from typing import Callable
 

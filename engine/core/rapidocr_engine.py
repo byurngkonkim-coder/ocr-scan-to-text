@@ -8,7 +8,6 @@ from __future__ import annotations
 import logging
 import re
 import threading
-from typing import Optional
 
 import numpy as np
 from PIL import Image

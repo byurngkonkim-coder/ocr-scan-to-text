@@ -23,7 +23,6 @@ def _find_suite_dir() -> Path:
 SUITE_DIR = _find_suite_dir()
 SUITE_ENGINE_DIR = SUITE_DIR / "engine" if (SUITE_DIR / "engine").is_dir() else SUITE_DIR
 DOCS_DIR = SUITE_DIR / "docs"
-SUITE_BACKUP_DIR = SUITE_DIR / "_백업"
 
 def _find_project_root() -> Path:
     # SUITE_DIR의 상위 폴더들을 순회하며 engine/core 가 존재하는 OCR 메인 루트를 동적 탐색
@@ -41,10 +40,7 @@ TOOLS_DIR = ENGINE_DIR / "tools"
 RESULTS_DIR = PROJECT_ROOT / "02_결과"
 DEFAULT_TARGET_DIR = RESULTS_DIR / "_재처리"
 INFO_DIR = DEFAULT_TARGET_DIR / "_책정보"
-BASELINE_FILE = DEFAULT_TARGET_DIR / "_점검기준.json"
 BACKUP_ROOT = PROJECT_ROOT / "_백업"
-USER_TYPOS_FILE = ENGINE_DIR / "user_typos.tsv"
-LOG_DOC_FILE = PROJECT_ROOT / "docs" / "순차개선_기록.md"
 
 for _p in (str(SUITE_ENGINE_DIR), str(SUITE_DIR), str(ENGINE_DIR), str(TOOLS_DIR)):
     if _p not in sys.path:
