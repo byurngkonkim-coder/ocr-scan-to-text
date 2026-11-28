@@ -52,3 +52,4 @@ engine/poppler/
 
 # Serena (coding tool) local cache
 .serena/
+**/_백업/move_log_*.tsv
