@@ -14,6 +14,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from core import spacing
+
 PATH = Path(__file__).resolve().parent.parent / "user_typos.tsv"
 _HEADER = "# 사용자 오타 사전 — 틀린 말<TAB>고칠 말. ② 일괄 처리 탭 '의심 목록'에서 등록한다.\n"
 _MIN_LEN = 2
@@ -44,19 +46,55 @@ def _compiled(path: Path) -> tuple[float, dict[str, str], re.Pattern | None]:
     return _cache[path]
 
 
+_HANGUL_RE = re.compile(r"[가-힣]")
+_GUARD_MARGIN = 3.0   # spacing._JOIN_MARGIN 과 같은 값
+
+
+def _window(text: str, start: int, end: int) -> tuple[int, int]:
+    """[start, end) 를 품은 어절과 같은 줄의 앞뒤 어절 하나씩 — 문맥 점수를 잴 범위."""
+    ls = text.rfind("\n", 0, start) + 1
+    le = text.find("\n", end)
+    le = len(text) if le == -1 else le
+    toks = [(ls + t.start(), ls + t.end()) for t in re.finditer(r"\S+", text[ls:le])]
+    i = next(k for k, (s, e) in enumerate(toks) if e > start)
+    j = next((k for k, (s, e) in enumerate(toks) if e >= end), len(toks) - 1)
+    return toks[max(i - 1, 0)][0], toks[min(j + 1, len(toks) - 1)][1]
+
+
+def improves(text: str, start: int, end: int, right: str) -> bool:
+    """text[start:end] 를 right 로 바꾸면 그 자리 문맥(앞뒤 어절)의 Kiwi 점수가 _GUARD_MARGIN 이상 오르는가.
+    kiwipiepy 가 없거나 한글이 없는 바꿈은 판단하지 않고 True."""
+    if not spacing.is_available() or not _HANGUL_RE.search(text[start:end] + right):
+        return True
+    a, b = _window(text, start, end)
+    before = text[a:b]
+    after = before[:start - a] + right + before[end - a:]
+    with spacing._lock:
+        k = spacing._get()
+        return k.analyze(after)[0][1] - k.analyze(before)[0][1] >= _GUARD_MARGIN
+
+
 def apply(text: str, path: Path | None = None) -> tuple[str, int]:
-    """(본문, 바꾼 곳 수)."""
+    """(본문, 바꾼 곳 수).
+
+    바꿀 자리마다 improves() 로 문맥이 확실히 나아질 때만 바꾼다. 틀린 말이 정상 낱말 속에 들어 있으면
+    부분 일치로 낱말을 망가뜨린다 — 2026-12-05 실측: 하루 새 등록된 973개 중 '지를→쥐를'('에너지를'→'에너쥐를')·
+    '이디→어디'('아이디어')·'전히→전이'('여전히') 등이 책마다 수백 곳을 망쳤다(11권).
+    """
     _, pairs, pat = _compiled(path or PATH)
     if not text or pat is None:
         return text, 0
-    n = 0
-
-    def _sub(m: re.Match) -> str:
-        nonlocal n
+    out, last, n = [], 0, 0
+    for m in pat.finditer(text):
+        right = pairs[m.group()]
+        if not improves(text, m.start(), m.end(), right):
+            continue
+        out.append(text[last:m.start()])
+        out.append(right)
+        last = m.end()
         n += 1
-        return pairs[m.group()]
-
-    return pat.sub(_sub, text), n
+    out.append(text[last:])
+    return "".join(out), n
 
 
 def count(text: str, wrong: str) -> int:

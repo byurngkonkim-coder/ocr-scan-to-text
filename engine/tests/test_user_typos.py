@@ -1,5 +1,7 @@
 """사용자 오타 사전 — 의심 목록에서 사람이 확인해 등록한 항목만 글자를 바꾼다(intent 2026-10-17)."""
-from core import user_typos
+import pytest
+
+from core import spacing, user_typos
 
 
 def test_registered_pairs_are_applied(tmp_path):
@@ -59,6 +61,18 @@ def test_real_dictionary_keeps_normal_words():
     ]
     for s in keep:
         assert user_typos.apply(s) == (s, 0), s
+
+
+@pytest.mark.skipif(not spacing.is_available(), reason="kiwipiepy 미설치")
+def test_context_guard_blocks_partial_match_in_normal_word(tmp_path):
+    """잘못 등록한 항목이 정상 낱말 속에서 맞아도 문맥 점수가 나빠지면 바꾸지 않는다(2026-12-05 실측 피해 사례)."""
+    p = tmp_path / "user_typos.tsv"
+    user_typos.add([("지를", "쥐를"), ("이디", "어디"), ("전히", "전이"), ("장에", "장애"),
+                    ("날아", "나라"), ("젊어", "짊어"), ("호홉", "호흡"), ("홍분", "흥분")], p)
+    keep = "필요한 에너지를 얻는다. 좋은 아이디어는 여전히 심장에 남는다. 새가 날아 갔다. 몸은 젊어 보였다."
+    assert user_typos.apply(keep, p) == (keep, 0)
+    fixed, n = user_typos.apply("명상과 복식호홉 등을 한다. 쉽게 홍분해서 탈이다.", p)
+    assert fixed == "명상과 복식호흡 등을 한다. 쉽게 흥분해서 탈이다." and n == 2
 
 
 def test_file_is_plain_tsv(tmp_path):

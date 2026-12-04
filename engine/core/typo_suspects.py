@@ -13,7 +13,7 @@ import re
 import threading
 from pathlib import Path
 
-from core import ocr_typos, spacing
+from core import ocr_typos, spacing, user_typos
 
 SUBDIR = "_의심목록"
 _MODE = "basic_with_continual_and_lengthening"
@@ -100,7 +100,6 @@ def find(text: str, user_dict: dict[str, str] | None = None) -> list[dict]:
     if not text or not spacing.is_available():
         return []
     if user_dict is None:
-        from core import user_typos
         user_dict = user_typos.load()
     lines = [ln for ln in text.split("\n") if re.search("[가-힣]", ln)]
     if not lines:
@@ -114,6 +113,10 @@ def find(text: str, user_dict: dict[str, str] | None = None) -> list[dict]:
         if wrong in user_dict or (wrong, sugg) in seen:
             continue
         i = text.find(wrong)
+        # 제안대로 바꿔도 문맥 점수가 확실히 오르지 않으면 목록에 내지 않는다 — 사전 적용과 같은 검사.
+        # 2026-12-05: 목록에서 일괄 등록된 '궁금→구글'·'밝은→반음'·'지를→쥐를' 이 결과 11권을 망쳤다.
+        if i < 0 or not user_typos.improves(text, i, i + len(wrong), sugg):
+            continue
         ctx = text[max(0, i - _CTX):i + len(wrong) + _CTX].replace("\n", " ")
         seen[(wrong, sugg)] = {"wrong": wrong, "suggestion": sugg,
                                "count": text.count(wrong), "context": ctx}
