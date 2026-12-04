@@ -749,7 +749,8 @@ def _suspect_register(book, table):
     if not picked:
         rows, _ = _suspect_rows(book)
         return rows, "<div class='note info'>등록할 항목의 '등록' 칸을 먼저 체크하세요.</div>"
-    added, rejected = user_typos.add(picked)
+    src = next((p for p in (RESULTS_DIR / f"{book}.md", RESULTS_DIR / f"{book}.txt") if p.exists()), None)
+    added, rejected = user_typos.add(picked, text=src.read_text(encoding="utf-8") if src else None)
     rows, _ = _suspect_rows(book)
     msg = f"{added}개 등록했습니다. '결과 파일 다시 교정'을 누르면 이 책에도 반영됩니다."
     if rejected:

@@ -114,15 +114,32 @@ def _reject_reason(wrong: str, right: str, pairs: dict[str, str]) -> str:
     return ""
 
 
-def add(new_pairs, path: Path | None = None) -> tuple[int, list[tuple[str, str, str]]]:
-    """(등록 수, [(틀린 말, 고칠 말, 거부 사유)]). 같은 틀린 말은 새 고칠 말로 바꾼다."""
+_MIN_FIT = 1 / 3   # 책 안에서 고쳐지는 자리가 이 비율 아래면 틀린 말이 정상 낱말 조각이다
+
+
+def _context_reason(wrong: str, right: str, text: str) -> str:
+    """등록하려는 책 본문에서 improves() 를 통과하는 자리가 드물면 거부한다.
+    2026-12-05: '지를→쥐를'(1,586곳 중 2곳)·'이에→위에'(1,054곳 중 20곳)·'전히→전이'(1,336곳 중 32곳)가
+    의심 목록에서 등록돼 결과 13권을 망쳤다 — 틀린 말이 정상 낱말('에너지를'·'사이에'·'여전히') 속에 흔했다."""
+    spots = [m.start() for m in re.finditer(re.escape(wrong), text)]
+    if not spots:
+        return ""
+    fit = sum(improves(text, s, s + len(wrong), right) for s in spots)
+    if fit < max(1, len(spots) * _MIN_FIT):
+        return f"이 책 {len(spots)}곳 중 {fit}곳만 고쳐져 정상 낱말을 망가뜨립니다"
+    return ""
+
+
+def add(new_pairs, path: Path | None = None, text: str | None = None) -> tuple[int, list[tuple[str, str, str]]]:
+    """(등록 수, [(틀린 말, 고칠 말, 거부 사유)]). 같은 틀린 말은 새 고칠 말로 바꾼다.
+    text(등록하는 책 본문)를 주면 그 본문에서 문맥 검사(_context_reason)도 한다."""
     path = path or PATH
     pairs = load(path)
     added, rejected = 0, []
     for wrong, right in new_pairs:
         wrong, right = (wrong or "").strip(), (right or "").strip()
         others = {w: r for w, r in pairs.items() if w != wrong}
-        reason = _reject_reason(wrong, right, others)
+        reason = _reject_reason(wrong, right, others) or (_context_reason(wrong, right, text) if text else "")
         if reason:
             rejected.append((wrong, right, reason))
             continue

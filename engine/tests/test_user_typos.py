@@ -58,9 +58,16 @@ def test_real_dictionary_keeps_normal_words():
         "영원이라고 보아도", "이런 전언은", "사람들과 교유하라", "페기는 말했다",
         "공부체력과 심부체온", "계단게임", "역전게임", "야구메이저리그", "손사래를 쳤다",
         "브래트랜드에게", "그대신리더들은", "까지헤아려", "현제품의 취약점",
+        # 2026-12-05 일괄 등록 973개에서 훼손된 낱말(문맥 검사 + 사전 정리)
+        "필요한 에너지를 얻는다", "좋은 아이디어가 떠올랐다", "그는 여전히 웃었다", "정말 궁금했다",
+        "심장에 무리가 간다", "의자에 앉았다", "결단력이 필요하다", "비행기가 날아갔다", "몸은 젊어 보였다",
+        "궁극적인 목표", "아이에게 말했다", "부지런히 일했다", "밝은 빛을 향해", "예정된 일정",
     ]
+    words = user_typos.load()
     for s in keep:
         assert user_typos.apply(s) == (s, 0), s
+        # 문맥 검사에 기대지 않고 사전 자체에도 이 낱말들의 조각이 없어야 한다
+        assert not [w for w in words if w in s], s
 
 
 @pytest.mark.skipif(not spacing.is_available(), reason="kiwipiepy 미설치")
@@ -73,6 +80,16 @@ def test_context_guard_blocks_partial_match_in_normal_word(tmp_path):
     assert user_typos.apply(keep, p) == (keep, 0)
     fixed, n = user_typos.apply("명상과 복식호홉 등을 한다. 쉽게 홍분해서 탈이다.", p)
     assert fixed == "명상과 복식호흡 등을 한다. 쉽게 흥분해서 탈이다." and n == 2
+
+
+@pytest.mark.skipif(not spacing.is_available(), reason="kiwipiepy 미설치")
+def test_register_rejects_fragment_of_normal_words(tmp_path):
+    """책 본문을 주면, 그 책에서 고쳐지는 자리가 드문 항목(정상 낱말 조각)은 등록을 거부한다."""
+    p = tmp_path / "user_typos.tsv"
+    book = "필요한 에너지를 얻는다. 메시지를 보냈다. 의지를 다졌다. 명상과 복식호홉 등을 한다."
+    added, rejected = user_typos.add([("지를", "쥐를"), ("호홉", "호흡")], p, text=book)
+    assert added == 1 and user_typos.load(p) == {"호홉": "호흡"}
+    assert rejected[0][0] == "지를" and "곳만" in rejected[0][2]
 
 
 def test_file_is_plain_tsv(tmp_path):
