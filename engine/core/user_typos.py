@@ -17,6 +17,7 @@ from pathlib import Path
 from core import spacing
 
 PATH = Path(__file__).resolve().parent.parent / "user_typos.tsv"
+REMOVED_PATH = PATH.with_name("user_typos_removed.tsv")   # 정리에서 뺀 쌍 — 백업 합치기·재등록으로 되살아나지 않게
 _HEADER = "# 사용자 오타 사전 — 틀린 말<TAB>고칠 말. ② 일괄 처리 탭 '의심 목록'에서 등록한다.\n"
 _MIN_LEN = 2
 
@@ -135,11 +136,13 @@ def add(new_pairs, path: Path | None = None, text: str | None = None) -> tuple[i
     text(등록하는 책 본문)를 주면 그 본문에서 문맥 검사(_context_reason)도 한다."""
     path = path or PATH
     pairs = load(path)
+    removed = load(REMOVED_PATH) if path == PATH else {}
     added, rejected = 0, []
     for wrong, right in new_pairs:
         wrong, right = (wrong or "").strip(), (right or "").strip()
         others = {w: r for w, r in pairs.items() if w != wrong}
-        reason = _reject_reason(wrong, right, others) or (_context_reason(wrong, right, text) if text else "")
+        reason = (("2026-12-05 사전 정리에서 잘못된 항목으로 뺀 것입니다" if removed.get(wrong) == right else "")
+                  or _reject_reason(wrong, right, others) or (_context_reason(wrong, right, text) if text else ""))
         if reason:
             rejected.append((wrong, right, reason))
             continue

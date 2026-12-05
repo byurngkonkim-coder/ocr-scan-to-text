@@ -93,6 +93,21 @@ def test_register_rejects_fragment_of_normal_words(tmp_path):
     assert rejected[0][0] == "지를" and "곳만" in rejected[0][2]
 
 
+def test_removed_pairs_are_not_registered_again(tmp_path, monkeypatch):
+    """정리에서 뺀 쌍(user_typos_removed.tsv)은 백업 합치기·재등록으로 되살아나지 않는다."""
+    monkeypatch.setattr(user_typos, "PATH", tmp_path / "user_typos.tsv")
+    monkeypatch.setattr(user_typos, "REMOVED_PATH", tmp_path / "user_typos_removed.tsv")
+    user_typos.REMOVED_PATH.write_text("발건\t발권\n", encoding="utf-8")
+    added, rejected = user_typos.add([("발건", "발권"), ("호홉", "호흡")], user_typos.PATH)
+    assert added == 1 and rejected[0][:2] == ("발건", "발권")
+    assert user_typos.add([("발건", "발견")], user_typos.PATH)[0] == 1   # 바른 고칠 말은 받는다
+
+
+def test_real_removed_list_does_not_overlap_dictionary():
+    words, removed = user_typos.load(), user_typos.load(user_typos.REMOVED_PATH)
+    assert not [w for w, r in removed.items() if words.get(w) == r]
+
+
 def test_file_is_plain_tsv(tmp_path):
     p = tmp_path / "user_typos.tsv"
     user_typos.add([("바껄", "바꿀")], p)
