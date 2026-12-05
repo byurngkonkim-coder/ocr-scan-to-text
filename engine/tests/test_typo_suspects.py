@@ -34,6 +34,7 @@ def test_save_writes_tsv_under_results_subfolder(tmp_path):
     result.write_text("걷모습만 보고", encoding="utf-8")
     out, n = typo_suspects.save(result, user_dict={})
     assert out == tmp_path / typo_suspects.SUBDIR / "책A.tsv"
+    assert out.read_bytes().startswith(b"\xef\xbb\xbf"), "엑셀에서 한글이 깨지지 않게 BOM 으로 시작해야 한다"
     assert n >= 1
     assert result.read_text(encoding="utf-8") == "걷모습만 보고"     # 본문은 그대로
     rows = typo_suspects.read(out)

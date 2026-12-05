@@ -134,7 +134,8 @@ def save(result_path: Path, user_dict: dict[str, str] | None = None) -> tuple[Pa
     out.parent.mkdir(parents=True, exist_ok=True)
     body = "".join(f"{r['wrong']}\t{r['suggestion']}\t{r['count']}\t{r['context'].replace(chr(9), ' ')}\n"
                    for r in rows)
-    out.write_text(_HEAD + "\n" + body, encoding="utf-8")
+    # utf-8-sig(BOM): 엑셀은 BOM 없는 UTF-8 을 CP949 로 읽어 한글이 깨진다(2026-12-06 사용자 신고)
+    out.write_text(_HEAD + "\n" + body, encoding="utf-8-sig")
     return out, len(rows)
 
 
@@ -142,7 +143,7 @@ def read(path: Path) -> list[dict]:
     if not path.exists():
         return []
     rows = []
-    for line in path.read_text(encoding="utf-8").splitlines()[1:]:
+    for line in path.read_text(encoding="utf-8-sig").splitlines()[1:]:
         parts = line.split("\t")
         if len(parts) == 4:
             rows.append(dict(zip(_FIELDS, (parts[0], parts[1], int(parts[2]), parts[3]))))
