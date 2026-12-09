@@ -80,21 +80,34 @@ def atomic_write_json(path: Path, data) -> None:
             time.sleep(0.03 * (attempt + 1))
 
 
+# ── PC별 값 ───────────────────────────────────────────────────────────────────
+# config.json 은 git 으로 두 PC 가 공유한다. PC마다 다른 절대경로를 거기 두면 한쪽이 바꿀 때마다
+# 다른 PC 의 pull 이 막혀(2026-12-09 batch_input_dir) git 에 올리지 않는 config.local.json 에 둔다.
+_LOCAL_KEYS = {"batch_input_dir"}
+
+
+def _local_file() -> Path:
+    return _CONFIG_FILE.with_name("config.local.json")
+
+
 # ── 읽기 ──────────────────────────────────────────────────────────────────────
 
-def load() -> dict:
-    """설정 파일 로드. 없으면 기본값 반환."""
-    if not _CONFIG_FILE.exists():
-        return dict(_DEFAULTS)
+def _read(path: Path) -> dict:
+    if not path.exists():
+        return {}
     try:
-        with open(_CONFIG_FILE, encoding="utf-8") as f:
-            saved = json.load(f)
-        return {**_DEFAULTS, **saved}
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
     except json.JSONDecodeError:
-        backup_corrupt(_CONFIG_FILE)
-        return dict(_DEFAULTS)
+        backup_corrupt(path)
+        return {}
     except OSError:
-        return dict(_DEFAULTS)
+        return {}
+
+
+def load() -> dict:
+    """설정 파일 로드. 기본값 < config.json < config.local.json(이 PC 전용) 순서로 덮는다."""
+    return {**_DEFAULTS, **_read(_CONFIG_FILE), **_read(_local_file())}
 
 
 # 환경변수 우선 (키별로 허용하는 환경변수 이름 목록, 앞쪽이 우선)
@@ -130,8 +143,12 @@ def save(updates: dict) -> None:
     """설정 파일에 값 저장 (기존 설정 유지)."""
     current = load()
     current.update(updates)
+    # PC별 값은 config.local.json 으로 — 예전 config.json 에 남아 있던 값도 이때 옮겨진다
+    local = {k: current.pop(k) for k in _LOCAL_KEYS if k in current}
     # API 키는 파일에 저장하되 콘솔에 노출 금지
     atomic_write_json(_CONFIG_FILE, current)
+    if local:
+        atomic_write_json(_local_file(), local)
 
 
 def set_api_key(key: str) -> None:

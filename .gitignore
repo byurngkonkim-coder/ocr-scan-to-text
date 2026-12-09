@@ -35,6 +35,8 @@ engine/storage/history.json
 engine/storage/history.json.bak_*
 engine/usage_stats.json
 engine/ocr_server.pid
+# PC마다 다른 설정(batch_input_dir 등) — core/config.py _LOCAL_KEYS
+engine/config.local.json
 
 # Backup
 _백업/move_log_*.tsv
