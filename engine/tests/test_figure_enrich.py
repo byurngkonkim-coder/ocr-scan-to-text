@@ -233,6 +233,58 @@ def test_two_enriched_pages_in_a_row_do_not_repeat_the_second_head():
     assert figure_enrich.splice(out, new, raw)[0] == out
 
 
+def test_page_top_table_sitting_before_the_mark_is_not_repeated():
+    """실물(어려운무역실무 서술편 203→204쪽): 쪽 맨 위 표는 옛 결과에서 쪽 표지 앞(앞 쪽 구간 끝)에 놓인다.
+    그 표와 뒤따르는 제목까지가 이 쪽 글이므로, 받은 글로 바꿀 때 앞 구간에서 떼야 표가 두 번 나오지 않는다.
+    제목 줄은 '##' 만 남기지 않고 받은 글 쪽에 제목으로 살린다."""
+    table = "| 부화인 | 주화인을 보조하여 표시 |\n| --- | --- |\n| 중량표시 | 순중량과 총중량을 표기 |"
+    text = ("[p.203]\n앞 쪽 본문이 여기서 끝난다.\n\n" + table + "\n\n## 15.분할선적과 할부선적의 차이점\n\n"
+            "[p.204]\n분할선적과 할부선적의 차이는 선적 일정이 잡혀 있느냐로 나뉜다.\n[p.205]\n다음 쪽 본문이다.\n")
+    raw = {203: "앞 쪽 본문이 여기서 끝난다.",
+           204: "\n⟨TABLE:204-1⟩\n\n15.분할선적과할부선적의차이점\n분할선적과 할부선적의 차이는 선적 일정이 잡혀 있느냐로 나뉜다.",
+           205: "다음 쪽 본문이다."}
+    figs = {204: ["[표 1]\n" + table]}
+    new = ("| 부화인 | 주화인을 보조하여 표시 |\n| :--- | :--- |\n| 중량표시 | 순중량과 총중량을 표기 |\n\n"
+           "**15. 분할선적과 할부선적의 차이점**\n\n분할선적과 할부선적의 차이는 선적 일정이 잡혀 있느냐로 나뉜다.")
+    out, rep = figure_enrich.splice(text, {204: new}, raw, figs)
+    assert rep["done"] == [204]
+    assert out.startswith("[p.203]\n앞 쪽 본문이 여기서 끝난다.\n\n[p.204]\n| 부화인 |")
+    assert out.count("부화인") == 1 and out.count("중량표시") == 1
+    assert out.count("## 15.분할선적과 할부선적의 차이점") == 1 and "##\n" not in out
+    assert figure_enrich.splice(out, {204: new}, raw, figs)[0] == out
+    # 앞 쪽 자기 표에 같은 줄이 있으면(표 머리 반복) 건드리지 않는다
+    same = figure_enrich.splice(text, {204: new}, raw, {**figs, 203: figs[204]})[0]
+    assert same.count("부화인") == 2
+
+
+def test_next_page_heading_before_the_mark_stays_once_at_the_end():
+    """실물(어려운무역실무 part2 451쪽): 다음 쪽 제목이 쪽 표지 앞(이 구간 끝)에 서 있다. 받은 글에 그 제목이
+    없다고 쪽 맨 앞에 한 번 더 세우면 제목이 두 번 나오고 자리도 틀린다."""
+    text = ("[p.451]\n수입신고필증 을지 품명 COCOA POWDER 수량 단가 금액 이하여백\n\n## 2.양수도 계약서\n\n"
+            "[p.452]\n양수도 계약서 양도자 상호 사업자번호 주소 대표이사\n")
+    raw = {451: "수입신고필증 을지 품명 COCOA POWDER 수량 단가 금액 이하여백",
+           452: "2.양수도 계약서\n양수도 계약서 양도자 상호 사업자번호 주소 대표이사"}
+    new = "| 수입신고필증 | 을지 |\n|---|---|\n| 품명 | COCOA POWDER |\n| 수량 단가 금액 | 이하여백 |"
+    out, rep = figure_enrich.splice(text, {451: new}, raw)
+    assert rep["done"] == [451] and out.count("## 2.양수도 계약서") == 1
+    assert out.startswith("[p.451]\n| 수입신고필증 |") and "\n\n## 2.양수도 계약서\n\n[p.452]\n" in out
+
+
+def test_splicing_twice_leaves_an_already_spliced_page_alone():
+    """실물(보강을 두 번에 나눠 돌린 책): 쪽이 문장 중간에서 끝나면 받은 글 끝에 잘린 조각이 있다. 한 번 끼운 글에
+    다시 끼울 때 그 조각을 또 붙이면 같은 글이 두 번 나온다 — 이미 끼운 쪽은 건드리지 않는다."""
+    text = ("[p.82]\n품목 수량 단가 표의 옛 글이다\n\n지게차로 들어 올릴 수 있도록 파레트 작업을 하게 됩니다. 이렇게 물품을 파\n"
+            "[p.83]\n레트에 올려 고정하는 작업을 말한다.\n")
+    raw = {82: "품목 수량 단가 표의 옛 글이다 지게차로 들어 올릴 수 있도록 파레트 작업을 하게 됩니다. 이렇게 물품을 파",
+           83: "레트에 올려 고정하는 작업을 말한다."}
+    new = {82: "| 품목 | 수량 |\n|---|---|\n| 단가 | 표의 옛 글이다 |\n\n"
+               "지게차로 들어 올릴 수 있도록 파레트 작업을 하게 됩니다. 이렇게 물품을 파"}
+    once, rep = figure_enrich.splice(text, new, raw)
+    twice, rep2 = figure_enrich.splice(once, new, raw)
+    assert rep["done"] == rep2["done"] == [82] and twice == once
+    assert once.count("파레트 작업을 하게 됩니다") == 1 and once.count("이렇게 물품을 파") == 1
+
+
 def test_code_fence_stripped():
     assert figure_enrich._unfence("```markdown\n본문\n```") == "본문"
 

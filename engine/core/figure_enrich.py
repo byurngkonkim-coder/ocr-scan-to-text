@@ -35,6 +35,7 @@ _TOKEN_RE = re.compile(r'⟨TABLE:[^⟩]*⟩')
 _TABLE_CH_RE = re.compile(r'[|<]')          # Markdown 표·HTML 표 줄에만 나오는 글자
 _ANCHOR, _ANCHOR_MIN, _ANCHOR_STEP, _ANCHOR_SPAN = 24, 12, 20, 200     # page_marks 와 같은 값
 _DPI_MIN = 200
+_APPLIED_MIN = 0.6    # 받은 글의 줄 가운데 구간에 글자 그대로 있는 몫 — 이만큼이면 이미 끼운 쪽
 _LEN_MIN = 0.6        # 응답 글자 수 ÷ 읽은 글자 수 하한
 _LEN_MAX = 2.5        # 상한 — 넘으면 지어낸 글 의심
 _MATCH_MIN = 0.6      # 읽은 글자의 두 글자 묶음 중 응답에 든 몫 하한 — 정답 세트 실측: 같은 쪽 0.79~0.99,
@@ -265,9 +266,35 @@ def _finish(new: str, old: str, page_num: int) -> str:
     return "\n\n".join([*lost, text]) if lost else text
 
 
-def splice(text: str, new_pages: dict[int, str], raw: dict[int, str]) -> tuple[str, dict]:
+def _table_lines(figures) -> list[str]:
+    """감지 기록의 표(Markdown) 줄 — 구분선('| --- |')처럼 글자가 없는 줄은 뺀다. _norm 한 글."""
+    return [n for f in figures or [] for l in str(f).split("\n")
+            if l.lstrip().startswith("|") and len(n := _norm(l)) >= 4]
+
+
+def _page_top_before_mark(prev: str, own: list[str], prev_own: list[str], new: str) -> int | None:
+    """앞 구간 prev 안에서 이 쪽 글이 시작하는 줄의 자리. 쪽 맨 위 표는 옛 결과에서 쪽 표지 앞에 놓이므로
+    (표 자리표시가 쪽 첫 글자보다 앞), 이 쪽 표의 첫 줄부터 구간 끝까지가 이 쪽 글이다. 받은 글 new 에
+    그 글이 들어 있을 때만 자리를 돌려준다. 앞 쪽 자기 표에도 있는 줄(표 머리 반복)은 근거로 쓰지 않는다."""
+    first = next((n for n in own if n not in set(prev_own)), None)
+    if not first:
+        return None
+    at, hit = 0, None
+    for line in prev.split("\n"):
+        if _norm(line) == first:
+            hit = at
+        at += len(line) + 1
+    if hit is None or _share(_norm(prev[hit:]), _norm(new)) < _MATCH_MIN:
+        return None
+    return hit
+
+
+def splice(text: str, new_pages: dict[int, str], raw: dict[int, str],
+           figs: dict[int, list[str]] | None = None) -> tuple[str, dict]:
     """결과 글의 쪽 구간을 new_pages 의 글로 바꾼다. raw: {쪽번호: 판독 원문} — 쪽 경계 문장을 가르는 데 쓴다.
+    figs: {쪽번호: 감지 기록} — 쪽 표지 앞에 놓인 쪽 맨 위 표를 찾는 데 쓴다(없으면 그 처리를 하지 않는다).
     → (새 글, {done: [쪽], skipped: {쪽: 사유}}). 바꾸지 못할 쪽은 그대로 두고 사유를 남긴다."""
+    figs = figs or {}
     marks = [(int(m.group(1)), m.start(), m.end()) for m in _MARK_RE.finditer(text)]
     pos = {no: k for k, (no, _, _) in enumerate(marks)}
     segs = [text[e:(marks[k + 1][1] if k + 1 < len(marks) else len(text))] for k, (_, _, e) in enumerate(marks)]
@@ -286,8 +313,25 @@ def splice(text: str, new_pages: dict[int, str], raw: dict[int, str]) -> tuple[s
         seg = segs[k]
         body = seg.rstrip()
         new = new_pages[no].strip()
+        # 이미 끼운 쪽은 그대로 둔다 — 받은 글의 줄이 구간에 글자 그대로 들어 있다(옛 판독은 띄어쓰기·표 모양이
+        # 달라 그대로 겹치지 않는다). 끼운 글에 한 번 더 끼우면 쪽 경계 문장을 다시 갈라 조각이 두 번 나온다
+        # (실물: 보강을 두 번에 나눠 돌린 책)
+        lines = [l for l in new.split("\n") if l.strip()]
+        have = set(seg.split("\n"))
+        cut = [h for h in have if len(h) >= 20]      # 쪽 경계에서 앞·뒤가 잘려 들어간 줄(받은 줄의 앞머리나 끝)
+        if lines and sum(l in have or any(l.startswith(h) or l.endswith(h) for h in cut)
+                         for l in lines) >= _APPLIED_MIN * len(lines):
+            done.append(no)
+            continue
+        carry = ""       # 앞 구간에서 뗀 이 쪽 글 — 그 안의 제목 줄을 받은 글에 제목으로 살린다
+        top = (_page_top_before_mark(out[k - 1], _table_lines(figs.get(no)),
+                                     _table_lines(figs.get(marks[k - 1][0])), new) if k > 0 else None)
+        if top is not None:
+            prev = out[k - 1]
+            carry = prev[top:].rstrip()
+            out[k - 1] = prev[:top].rstrip() + prev[len(prev.rstrip()):]
         # 앞 구간 끝의 걸친 문장 — 그 꼬리(이 쪽 첫머리)가 받은 글 앞에 또 있다
-        if k > 0 and (st := _straddle(segs[k - 1], seg, raw.get(no, ""))):
+        elif k > 0 and (st := _straddle(segs[k - 1], seg, raw.get(no, ""))):
             tail = _norm(segs[k - 1].rstrip()[st[1]:])
             gn, gi = _nmap(new)
             key = tail[-_ANCHOR:]
@@ -302,7 +346,11 @@ def splice(text: str, new_pages: dict[int, str], raw: dict[int, str]) -> tuple[s
                 # 앞 구간도 보강된 쪽이면 그 끝에 이어 붙여 둔 몫이 같은 글이다
                 prev = out[k - 1]
                 body_prev = prev.rstrip()
-                out[k - 1] = body_prev[:len(body_prev) - len(raw_tail)].rstrip() + prev[len(body_prev):]
+                left = body_prev[:len(body_prev) - len(raw_tail)]
+                ls = left.rfind("\n") + 1
+                if re.fullmatch(r'#{1,6} *', left[ls:]):      # 제목 줄이면 '##' 만 남기지 않고 줄째 옮긴다
+                    carry, left = left[ls:] + raw_tail, left[:ls]
+                out[k - 1] = left.rstrip() + prev[len(body_prev):]
         # 이 구간 끝의 걸친 문장 — 옛 글 그대로 두고, 받은 글 끝의 잘린 앞부분은 뗀다
         keep = ""
         if k + 1 < len(marks) and (st := _straddle(seg, segs[k + 1], raw.get(marks[k + 1][0], ""))):
@@ -317,8 +365,10 @@ def splice(text: str, new_pages: dict[int, str], raw: dict[int, str]) -> tuple[s
                 new = new[:gi[i]].rstrip()
             elif key:
                 keep = body[st[1]:]          # 잘린 앞부분을 못 찾음 — 받은 글 끝에 뒤 쪽 몫만 잇는다
-        new = _finish(new, body, no)
-        out[k] = "\n\n".join(x for x in (new, keep) if x) + seg[len(body):]
+        # 제목은 이 쪽 몫에서만 찾는다 — 끝에 그대로 두는 글(keep) 속 제목(다음 쪽 제목이 표지 앞에 선 것)까지
+        # 넣으면 받은 글에 없다고 쪽 맨 앞에 한 번 더 세운다(실물: part2 451쪽 '## 2.양수도 계약서' 두 번)
+        new = _finish(new, carry + "\n" + body[:len(body) - len(keep)], no)
+        out[k] ="\n\n".join(x for x in (new, keep) if x) + seg[len(body):]
         done.append(no)
     head = text[:marks[0][1]] if marks else text
     return head + "".join(text[s:e] + out[k] for k, (_, s, e) in enumerate(marks)), {"done": done, "skipped": skipped}
@@ -358,7 +408,7 @@ def apply_cached(text: str, source_md: Path | str) -> tuple[str, dict]:
     pages, _, skip = _load(source_md)
     if skip:
         return text, {"done": [], "skipped": {n: skip for n in cache}}
-    return splice(text, cache, {p.page_num: p.raw_text for p in pages})
+    return splice(text, cache, {p.page_num: p.raw_text for p in pages}, {p.page_num: p.figures for p in pages})
 
 
 def resplice(md_path: Path | str, backup_dir: Path | None = None) -> dict:
@@ -377,9 +427,11 @@ def resplice(md_path: Path | str, backup_dir: Path | None = None) -> dict:
     return rep
 
 
-def enrich(md_path: Path | str, backup_dir: Path | None = None, progress=None, only: list[int] | None = None) -> dict:
+def enrich(md_path: Path | str, backup_dir: Path | None = None, progress=None, only: list[int] | None = None,
+           pdf: Path | None = None) -> dict:
     """결과 한 권을 보강한다. → {name, targets, sent, done, failed, skipped, status, backup}
-    쪽마다 보관하므로 도중에 멈춰도 다시 실행하면 이어서 한다. progress(끝난 쪽 수, 보낼 쪽 수)."""
+    쪽마다 보관하므로 도중에 멈춰도 다시 실행하면 이어서 한다. progress(끝난 쪽 수, 보낼 쪽 수).
+    pdf: 원본 PDF 를 아는 호출자(① 처리 직후 — 올린 파일)가 넘긴다. 없으면 입력 폴더·이력에서 찾는다."""
     md_path = Path(md_path)
     row = {"name": md_path.name, "targets": 0, "sent": 0, "done": [], "failed": {}, "skipped": {}, "status": "",
            "backup": None}
@@ -403,7 +455,7 @@ def enrich(md_path: Path | str, backup_dir: Path | None = None, progress=None, o
                     {p.page_num: p.raw_text for p in pages})
     row["skipped"].update(dry["skipped"])
     todo = [n for n in todo if n not in dry["skipped"]]
-    pdf = find_pdf(md_path, meta) if todo else None
+    pdf = (pdf or find_pdf(md_path, meta)) if todo else None
     if todo and pdf is None:
         row["status"] = f"건너뜀 — 원본 PDF 를 찾지 못함({meta.get('source') or '이름 모름'})"
         todo = []

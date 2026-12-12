@@ -160,7 +160,35 @@ def queue_choices() -> list[tuple[str, int]]:
     order = itertools.count(1)
     return [(f"{_ICON.get(j.state, '')} {j.state}"
              + (f" {next(order)}번째" if j.state == "대기" else "")
-             + f" · {j.path.name}", j.id) for j in jobs]
+             + f" · {j.path.name}" + _job_note(j), j.id) for j in jobs]
+
+
+def _job_note(j: Job) -> str:
+    """대기열 한 줄 뒤에 붙는 진행·결과 — 목록 하나로 상태를 다 보여 준다(예전엔 아래 표에 따로 있어
+    같은 파일이 두 번 보였다). 처리 중의 걸린 시간은 넣지 않는다 — 넣으면 3초마다 목록을 다시 그린다."""
+    note = j.result if j.state == "완료" else j.detail
+    if j.state == "완료" and j.detail:
+        note = f"⚠ {j.detail} · {j.result}"
+    took = f" · {_fmt_sec(j.ended - j.started)}" if j.started and j.ended else ""
+    return took + (f" — {note[:140]}" if note else "")
+
+
+def summary_html() -> str:
+    """대기열 위 한 줄 요약 — 파일별 상태는 대기열 목록(queue_choices)에 있다."""
+    with _lock:
+        jobs = list(_jobs)
+    if not jobs:
+        return ('<div class="note info">대기열이 비어 있습니다. 왼쪽 목록에서 파일을 고르고'
+                ' <b>선택 파일 일괄 처리</b>를 누르세요.</div>')
+    from core import config
+    done = sum(j.state in ("완료", "실패", "중단", "취소") for j in jobs)
+    running = [f"{j.path.name} {_fmt_sec(time.time() - j.started)}" for j in jobs
+               if j.state == "처리 중" and j.started]
+    hold = (" · ① 탭 처리가 끝나면 다음 파일을 시작합니다"
+            if direct_running.is_set() and any(j.state == "대기" for j in jobs) else "")
+    return (f"<div><b>대기열 {done}/{len(jobs)}</b> 끝남 · 동시 {config.get_batch_workers()}건"
+            + (f" · 처리 중 {html.escape(' / '.join(running))}" if running else "")
+            + f" — 브라우저를 닫아도 처리는 계속됩니다.{hold}</div>")
 
 
 def stop() -> None:

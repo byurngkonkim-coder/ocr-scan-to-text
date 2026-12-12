@@ -663,7 +663,7 @@ def _queue_view(sel, note=""):
     choices = batch_runner.queue_choices()
     ids = {v for _, v in choices}
     return (gr.update(choices=choices, value=[v for v in (sel or []) if v in ids]), choices,
-            batch_runner.status_html(), note)
+            batch_runner.summary_html(), note)
 
 
 # ── ④ 결과 파일 다시 교정 · 의심 목록─────────────────────────────────────────
@@ -1732,14 +1732,82 @@ def process_full(
     )
 
 
+def _enrich_summary(r: dict) -> str:
+    bits = [r["status"], f"보강 {len(r['done'])}쪽", f"구글 전송 {r['sent']}쪽"]
+    if r["failed"]:
+        bits.append(f"불합격 {len(r['failed'])}쪽(옛 글 그대로)")
+    if r["skipped"]:
+        bits.append(f"건너뜀 {len(r['skipped'])}쪽")
+    return " · ".join(bits)
+
+
+def _with_enrich(gen, enrich_on, file_obj):
+    """① 처리 끝에 표·도식 보강을 잇는다(intent 2026-12-12, 선택 칸을 켰을 때만 — 켠 것이 구글 전송 동의다).
+    처리 결과(.md)마다 표·도식 쪽을 Gemini 로 다시 받아 바꿔 넣고 전송 쪽 수를 상태에 적는다.
+    ② 일괄 처리는 이 함수를 거치지 않는다(로컬 전용)."""
+    last = None
+    for last in gen:
+        yield last
+    if not enrich_on or not last or not last[3]:
+        return
+    bar, status, preview, out, cont, imgs = last
+    mds = [Path(p) for p in ([out] if isinstance(out, str) else out) if str(p).lower().endswith(".md")]
+    if not mds:
+        yield (bar, status + "\n   표·도식 보강: 건너뜀 — 저장 형식이 md 일 때만 합니다.", preview, out, cont, imgs)
+        return
+    if not figure_enrich.gemini_vision.is_available():
+        yield (bar, status + "\n   표·도식 보강: 건너뜀 — Gemini API 키가 없거나 막혀 있습니다(③ 탭).",
+               preview, out, cont, imgs)
+        return
+    uploads = {Path(f.name).name: Path(f.name) for f in _as_file_list(file_obj)
+               if str(f.name).lower().endswith(".pdf")}
+    figure_enrich.stop.clear()
+    notes = []
+    for md in mds:
+        _, meta, _ = figure_enrich._load(md)
+        pdf = uploads.get(meta.get("source")) or (next(iter(uploads.values())) if len(uploads) == 1 else None)
+        box, state = {}, {"i": 0, "n": 0}
+
+        def work(md=md, pdf=pdf, box=box, state=state):
+            try:
+                box["r"] = figure_enrich.enrich(md, pdf=pdf, progress=lambda i, n: state.update(i=i, n=n))
+            except Exception as e:   # 보강 실패가 이미 끝난 처리 결과를 가리지 않게
+                box["e"] = f"{type(e).__name__}: {e}"
+
+        t = threading.Thread(target=work, name="figure-enrich", daemon=True)
+        t.start()
+        try:
+            while t.is_alive():
+                t.join(2.0)
+                yield (_progress_html(state["i"], state["n"], f"표·도식 보강 중 — {md.name}"),
+                       status + f"\n   표·도식 보강 중: {state['i']}/{state['n'] or '?'}쪽 (쪽당 약 15초, 구글 전송)",
+                       preview, out, cont, imgs)
+        finally:
+            if t.is_alive():         # '처리 중단' — 보내던 쪽까지만 받고 멈춘다(받은 쪽은 보관돼 교정 탭에서 이어서)
+                figure_enrich.stop.set()
+        notes.append(f"   표·도식 보강({md.name}): "
+                     + (_enrich_summary(box["r"]) if "r" in box else f"⚠ 실패 — {box.get('e', '알 수 없음')}"))
+    yield (bar, "\n".join([status, *notes]), preview, out, cont, imgs)
+
+
 def process_full_or_queue(
     file_obj, lang, fmt, no_preprocess, no_fallback, no_figure,
     llm_correct, llm_budget, api_key_input, vision_first_str,
-    cleanup=True, front_matter=False,
+    cleanup=True, front_matter=False, enrich=False,
     progress: gr.Progress = gr.Progress(track_tqdm=False),
 ):
     """① 탭 '전체 처리'. ② 일괄 처리 대기열이 돌고 있으면 겹치지 않게 대기열 끝에 넣는다.
-    여러 파일을 올렸으면 올린 순서대로 하나씩 처리한다."""
+    여러 파일을 올렸으면 올린 순서대로 하나씩 처리한다. enrich: 끝에 표·도식 보강(① 에서 직접 돌릴 때만)."""
+    yield from _with_enrich(_full_or_queue(
+        file_obj, lang, fmt, no_preprocess, no_fallback, no_figure, llm_correct, llm_budget, api_key_input,
+        vision_first_str, cleanup, front_matter, progress), enrich, file_obj)
+
+
+def _full_or_queue(
+    file_obj, lang, fmt, no_preprocess, no_fallback, no_figure,
+    llm_correct, llm_budget, api_key_input, vision_first_str,
+    cleanup, front_matter, progress,
+):
     rest = (lang, fmt, no_preprocess, no_fallback, no_figure,
             llm_correct, llm_budget, api_key_input, vision_first_str)
     files = _as_file_list(file_obj)
@@ -1747,7 +1815,8 @@ def process_full_or_queue(
         batch_runner.submit([f.name for f in files], rest,
                             {"cleanup": cleanup, "front_matter": front_matter})
         yield (_progress_html(0, 0, "대기열에 추가됨"),
-               "② 일괄 처리 대기열이 돌고 있어 끝에 추가했습니다. ② 탭에서 진행 상황을 볼 수 있습니다.",
+               "② 일괄 처리 대기열이 돌고 있어 끝에 추가했습니다. ② 탭에서 진행 상황을 볼 수 있습니다.\n"
+               "(대기열로 넘어간 파일은 표·도식 보강을 하지 않습니다 — 끝난 뒤 ② 교정 탭에서 실행하세요.)",
                "", None, gr.update(visible=False), None)
         return
     batch_runner.direct_running.set()
@@ -1815,7 +1884,7 @@ def process_continue(
     file_obj, lang, fmt, no_preprocess, no_fallback, no_figure,
     llm_correct, llm_budget, api_key_input, vision_first_str,
     cleanup, front_matter,
-    images_state,
+    images_state, enrich=False,
     progress: gr.Progress = gr.Progress(track_tqdm=False),
 ):
     """미리보기 이후 나머지 페이지를 이어서 처리."""
@@ -1823,14 +1892,14 @@ def process_continue(
     vision_first = "Vision 우선" in str(vision_first_str)
     batch_runner.direct_running.set()   # 대기열은 이 처리가 끝날 때까지 다음 파일을 시작하지 않는다
     try:
-        yield from _run_ocr(
+        yield from _with_enrich(_run_ocr(
             file_obj, lang, fmt, no_preprocess, no_fallback, no_figure,
             llm_correct, llm_budget, api_key_input,
             cached_images=images_state, start_page=PREVIEW_PAGES + 1,
             label="이어서 전체 처리",
             vision_first=vision_first, cleanup=cleanup, front_matter=front_matter,
             progress=progress,
-        )
+        ), enrich, file_obj)
     finally:
         batch_runner.direct_running.clear()
 
@@ -2359,6 +2428,13 @@ def build_ui() -> gr.Blocks:
                                 value=bool(config.get("remove_front_matter", False)),
                                 info="문장 정제가 켜져 있을 때만 동작합니다. 끄면(기본) 부속물을 그대로 둡니다.",
                             )
+                            enrich_chk = gr.Checkbox(
+                                label="표·도식 보강 — 표·도식이 있는 쪽을 Gemini 로 다시 받아 바꿔 넣기 (구글 전송·유료)",
+                                value=False,
+                                info="전체 처리 끝에 이어서 합니다. 표·도식이 감지된 쪽의 그림 전체(본문 포함)가 구글로 "
+                                     "전송됩니다 — 표가 많은 책은 수십~백여 쪽, 쪽당 약 15초. 저장 형식이 md 일 때만 "
+                                     "동작하고, 끝나면 전송한 쪽 수를 알려 줍니다. ② 일괄 처리에는 적용되지 않습니다.",
+                            )
                             fmt_input = gr.Radio(label="저장 형식", choices=_FMT_CHOICES,
                                                  value=cfg.get("default_format", "txt"))
                             with gr.Accordion("고급 설정 — 보통은 그대로 두세요", open=False):
@@ -2479,13 +2555,29 @@ def build_ui() -> gr.Blocks:
                                     queue_cancel_btn = gr.Button("선택 취소", size="sm")
                                     queue_retry_btn = gr.Button("다시 시도", size="sm")
                                 queue_note = gr.HTML("")
+                                # 상태는 목록 하나로 — 진행·결과가 목록 줄에 붙는다(예전엔 아래 표에 같은 파일이 또 나왔다)
+                                batch_status = gr.HTML(batch_runner.summary_html())
                                 queue_pick = gr.CheckboxGroup(show_label=False, choices=batch_runner.queue_choices(),
                                                               value=[], elem_classes=["batch-list", "queue-list"])
                                 queue_sig = gr.State(batch_runner.queue_choices())   # 바뀔 때만 목록을 다시 그린다
                                 with gr.Row():
                                     batch_stop_btn = gr.Button("대기열 전체 중단 ■", variant="stop", size="sm")
                                     batch_clear_btn = gr.Button("끝난 항목 지우기", size="sm")
-                                batch_status = gr.HTML(batch_runner.status_html(), elem_classes="queue-status")
+                                gr.HTML(_step_head(4, "표·도식 보강",
+                                        "처리가 끝난 결과에서 표·도식이 있는 쪽만 Gemini 로 다시 받아, 표는 칸 구조대로·도식은 "
+                                        "글자 도식(→ ↓ ├─)으로 바꿔 넣습니다. 일괄 처리와 달리 그 쪽의 그림 전체(본문 포함)가 "
+                                        "구글로 전송되고 요금이 듭니다. 먼저 '보낼 쪽 세기'로 쪽 수를 확인한 뒤 실행하세요. "
+                                        "응답이 이상한 쪽은 고치지 않고, 원본은 _백업 폴더에 보관합니다."))
+                                with gr.Row():
+                                    enrich_count_btn = gr.Button("보낼 쪽 세기", scale=1)
+                                    enrich_run_btn = gr.Button(_ENRICH_BTN, variant="primary", scale=2,
+                                                               interactive=False)
+                                    enrich_stop_btn = gr.Button("중단", size="sm")
+                                    enrich_refresh_btn = gr.Button("새로고침", size="sm")
+                                enrich_note = gr.HTML("")
+                                enrich_counted = gr.State([])
+                                enrich_list = gr.CheckboxGroup(show_label=False, choices=[], value=[],
+                                                               elem_classes=["batch-list", "queue-list"])
 
                     with gr.Tab("교정"):
                         with gr.Row(equal_height=False):
@@ -2525,21 +2617,6 @@ def build_ui() -> gr.Blocks:
                                     remake_refresh_btn = gr.Button("새로고침", size="sm")
                                 remake_note = gr.HTML("")
                                 remake_list = gr.CheckboxGroup(show_label=False, choices=[], value=[],
-                                                               elem_classes="batch-list")
-                                gr.HTML(_step_head(4, "표·도식 보강",
-                                        "표·도식이 있는 쪽만 Gemini 로 다시 받아, 표는 칸 구조대로·도식은 글자 도식(→ ↓ ├─)으로 "
-                                        "바꿔 넣습니다. 그 쪽의 그림 전체(본문 포함)가 구글로 전송되고 요금이 듭니다. "
-                                        "먼저 '보낼 쪽 세기'로 쪽 수를 확인한 뒤 실행하세요. 응답이 이상한 쪽은 고치지 않고, "
-                                        "원본은 _백업 폴더에 보관합니다."))
-                                with gr.Row():
-                                    enrich_count_btn = gr.Button("보낼 쪽 세기", scale=1)
-                                    enrich_run_btn = gr.Button(_ENRICH_BTN, variant="primary", scale=2,
-                                                               interactive=False)
-                                    enrich_stop_btn = gr.Button("중단", size="sm")
-                                    enrich_refresh_btn = gr.Button("새로고침", size="sm")
-                                enrich_note = gr.HTML("")
-                                enrich_counted = gr.State([])
-                                enrich_list = gr.CheckboxGroup(show_label=False, choices=[], value=[],
                                                                elem_classes="batch-list")
                 batch_timer = gr.Timer(3)
 
@@ -2716,7 +2793,7 @@ def build_ui() -> gr.Blocks:
             fn=_update_margin_config, inputs=[margin_filter_chk, margin_top_sld, margin_bottom_sld]
         ).then(
             fn=lambda: gr.update(visible=True), outputs=[stop_btn]
-        ).then(fn=process_full_or_queue, inputs=common_inputs, outputs=common_outputs,
+        ).then(fn=process_full_or_queue, inputs=common_inputs + [enrich_chk], outputs=common_outputs,
                show_progress="hidden")
         run_event.then(fn=lambda _: (gr.update(visible=False), gr.update(visible=False)),
                inputs=[images_state], outputs=[continue_row, stop_btn]
@@ -2724,7 +2801,7 @@ def build_ui() -> gr.Blocks:
 
         cont_event = continue_btn.click(
             fn=lambda: gr.update(visible=True), outputs=[stop_btn]
-        ).then(fn=process_continue, inputs=common_inputs + [images_state],
+        ).then(fn=process_continue, inputs=common_inputs + [images_state, enrich_chk],
                outputs=common_outputs,  # common_inputs에 이미 vision_first 포함
                show_progress="hidden")
         cont_event.then(fn=lambda _: (gr.update(visible=False), gr.update(visible=False)),
@@ -2894,7 +2971,7 @@ def build_ui() -> gr.Blocks:
         def _queue_tick(sel, sig):
             # 목록이 그대로면 다시 그리지 않는다 — 체크하는 도중에 화면이 바뀌어 체크가 풀리지 않게
             if batch_runner.queue_choices() == sig:
-                return gr.skip(), gr.skip(), batch_runner.status_html()
+                return gr.skip(), gr.skip(), batch_runner.summary_html()
             return _queue_view(sel)[:3]
 
         batch_timer.tick(fn=_queue_tick, inputs=[queue_pick, queue_sig],

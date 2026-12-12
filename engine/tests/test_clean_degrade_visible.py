@@ -48,4 +48,8 @@ def test_batch_queue_shows_note(monkeypatch, tmp_path):
         time.sleep(0.05)
     assert br._jobs[0].state == "완료"
     assert "정제 미적용 3/3" in br.status_html()
+    # 화면은 대기열 목록 하나로 상태를 보여 준다 — 경고·결과가 목록 줄에 있어야 한다(아래 표는 없앴다)
+    label = br.queue_choices()[0][0]
+    assert label.startswith("✅ 완료 · a.pdf") and "정제 미적용 3/3" in label and "a.txt" in label
+    assert "대기열 1/1" in br.summary_html() and "a.pdf" not in br.summary_html()
     br._jobs.clear()
