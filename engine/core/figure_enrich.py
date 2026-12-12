@@ -364,14 +364,29 @@ def splice(text: str, new_pages: dict[int, str], raw: dict[int, str],
             i = gn.rfind(key) if key else -1
             # 받은 글 끝의 표 칸('| 청구금액 | 110,000 |')은 잘린 문장이 아니다 — 떼지 않고 뒤 쪽 몫만 잇는다
             line = new[new.rfind("\n", 0, gi[i]) + 1:] if i >= 0 else ""
-            if i >= 0 and i >= len(gn) - len(frag) - 40 and not _TABLE_CH_RE.search(line):
+            # 받은 글에서 그 몫이 여러 문단이면 잘린 문장이 아니다 — 문장 끝 없이 한 줄로 이어 붙은 도표 글자(OCR)를
+            # 걸친 문장으로 잡은 것이다. 옛 줄을 남기면 두 번째 끼울 때 받은 글로 바뀐다(실물: 매킨지 83·84쪽)
+            if i >= 0 and i >= len(gn) - len(frag) - 40 and not _TABLE_CH_RE.search(line) \
+                    and "\n\n" not in new[gi[i]:].strip():
                 new = new[:gi[i]].rstrip()
             elif key:
                 keep = body[st[1]:]          # 잘린 앞부분을 못 찾음 — 받은 글 끝에 뒤 쪽 몫만 잇는다
         # 제목은 이 쪽 몫에서만 찾는다 — 끝에 그대로 두는 글(keep) 속 제목(다음 쪽 제목이 표지 앞에 선 것)까지
         # 넣으면 받은 글에 없다고 쪽 맨 앞에 한 번 더 세운다(실물: part2 451쪽 '## 2.양수도 계약서' 두 번)
         new = _finish(new, carry + "\n" + body[:len(body) - len(keep)], no)
-        out[k] = "\n\n".join(x for x in (new, keep) if x) + seg[len(body):]
+        sep = "\n\n"
+        last = new.rstrip().rsplit("\n\n", 1)[-1].strip()
+        # 뒤 쪽 몫만 이을 때 받은 글이 줄글 한 줄로, 문장 끝 없이 끝나면 쪽 중간에서 잘린 문장이다 — 문단으로 떼지 않고
+        # 옛 글처럼 잇는다(실물: part2 372쪽 '조사하⏎⏎는 회사가')
+        # 짧은 줄('목록'·'EDUTRADEHUB'·'FOB 금액 = ①+②')은 표제·로고라 잇지 않는다
+        if keep and st and keep == body[st[1]:] and len(_norm(last)) >= 20 and "\n" not in last \
+                and not _TABLE_CH_RE.search(last) and "->" not in last \
+                and not any(m.end() == len(last) for m in _SENT_END_RE.finditer(last)):
+            if body[st[1] - 1].isspace():
+                sep = " "
+            elif "가" <= keep[0] <= "힣":     # 낱말 중간 — 영문 조각('ncoterms2010)')은 붙이면 더 읽기 어렵다
+                sep = ""
+        out[k] = sep.join(x for x in (new, keep) if x) + seg[len(body):]
         done.append(no)
     head = text[:marks[0][1]] if marks else text
     return head + "".join(text[s:e] + out[k] for k, (_, s, e) in enumerate(marks)), {"done": done, "skipped": skipped}

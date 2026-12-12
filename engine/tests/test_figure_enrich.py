@@ -303,6 +303,40 @@ def test_splicing_twice_leaves_an_already_spliced_page_alone():
     assert once.count("파레트 작업을 하게 됩니다") == 1 and once.count("이렇게 물품을 파") == 1
 
 
+def test_unended_chart_line_at_page_end_takes_gemini_text_once():
+    """쪽 끝 도표 글자가 문장 끝 없이 다음 쪽 글과 한 줄로 이어져 있으면(OCR) 그 줄 전체가 '걸친 문장' 으로
+    잡혀, 첫 번째에는 받은 글의 도표를 떼고 옛 줄을 남겼다가 두 번째에는 받은 글을 넣어 결과가 바뀌었다
+    (실물: 매킨지 83·84쪽). 받은 글에서 그 몫이 여러 문단이면 잘린 문장이 아니다 — 받은 글을 그대로 쓴다."""
+    text = ("[p.5]\n앞 문단이다.\n\n자료원 내부 설문조사 프로젝트 관리 능력 부족 달성률 백 팔십 육십 "
+            "다음쪽 제목 줄 다음쪽 본문 글자들\n\n[p.6]\n남은 글\n")
+    raw = {5: "앞 문단이다. 자료원 내부 설문조사 프로젝트 관리 능력 부족 달성률 백 팔십 육십",
+           6: "다음쪽 제목 줄 다음쪽 본문 글자들 남은 글"}
+    new = {5: "앞 문단이다.\n\n자료원 : 내부 설문조사\n\n**프로젝트 관리 능력 부족**\n\n달성률 백 팔십 육십",
+           6: "다음쪽 제목 줄\n\n다음 쪽 본문 글자가 남은 글"}      # OCR 과 글자가 조금 달라 꼬리가 그대로 맞지 않는다
+    once, rep = figure_enrich.splice(text, new, raw)
+    assert rep["done"] == [5, 6]
+    assert "자료원 : 내부 설문조사" in once and "자료원 내부 설문조사" not in once
+    assert once.count("다음쪽 제목 줄") == 1
+    assert figure_enrich.splice(once, new, raw)[0] == once
+
+
+def test_sentence_cut_at_page_end_is_joined_not_split_into_paragraphs():
+    """받은 글이 여러 문단이라 옛 줄을 남기지 않을 때, 받은 글이 문장 중간에서 끝나면 뒤 쪽 몫을 문단으로
+    떼지 않고 잇는다(실물: part2 372쪽 '조사하⏎⏎는 회사가')."""
+    text = ("[p.5]\n앞 문단이다.\n\n조사 결과 보고서 보험사고가 발생하여 클레임이 생기면 손해를 조사하는 회사가 되겠습니다.\n\n"
+            "[p.6]\n일반적으로 둘은 같은 회사입니다.\n")
+    raw = {5: "앞 문단이다. 조사 결과 보고서 보험사고가 발생하여 클레임이 생기면 손해를 조사하",
+           6: "는 회사가 되겠습니다. 일반적으로 둘은 같은 회사입니다."}
+    new = {5: "앞 문단이다.\n\n**조사 결과 보고서**\n\n보험사고가 발생하여 클레임이 생기면 손해를 조사하"}
+    once, rep = figure_enrich.splice(text, new, raw)
+    assert rep["done"] == [5]
+    assert "손해를 조사하는 회사가 되겠습니다." in once and once.count("회사가 되겠습니다") == 1
+    assert figure_enrich.splice(once, new, raw)[0] == once
+    # 짧은 표제 줄(로고·'목록')에는 뒤 쪽 글을 붙이지 않는다
+    short = {5: "앞 문단이다.\n\n**조사 결과 보고서**\n\n손해 목록"}
+    assert "손해 목록\n\n" in figure_enrich.splice(text, short, raw)[0]
+
+
 def test_code_fence_stripped():
     assert figure_enrich._unfence("```markdown\n본문\n```") == "본문"
 
