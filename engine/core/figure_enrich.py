@@ -368,7 +368,7 @@ def splice(text: str, new_pages: dict[int, str], raw: dict[int, str],
         # 제목은 이 쪽 몫에서만 찾는다 — 끝에 그대로 두는 글(keep) 속 제목(다음 쪽 제목이 표지 앞에 선 것)까지
         # 넣으면 받은 글에 없다고 쪽 맨 앞에 한 번 더 세운다(실물: part2 451쪽 '## 2.양수도 계약서' 두 번)
         new = _finish(new, carry + "\n" + body[:len(body) - len(keep)], no)
-        out[k] ="\n\n".join(x for x in (new, keep) if x) + seg[len(body):]
+        out[k] = "\n\n".join(x for x in (new, keep) if x) + seg[len(body):]
         done.append(no)
     head = text[:marks[0][1]] if marks else text
     return head + "".join(text[s:e] + out[k] for k, (_, s, e) in enumerate(marks)), {"done": done, "skipped": skipped}
@@ -381,9 +381,13 @@ def plan(md_path: Path | str) -> dict:
     md_path = Path(md_path)
     pages, meta, skip = _load(md_path)
     want = targets(pages)
-    marked = {int(n) for n in re.findall(r'^\[p\.(\d+)\]$', md_path.read_text(encoding="utf-8"), re.M)}
+    text = md_path.read_text(encoding="utf-8")
+    marked = {int(n) for n in re.findall(r'^\[p\.(\d+)\]$', text, re.M)}
     cache = _read_cache(md_path)
     send = [n for n in want if n in marked and str(n) not in cache]
+    # 뒤 쪽 글이 섞여 못 바꾸는 쪽은 실행 때도 보내지 않는다 — 세는 수와 실제 전송 수를 맞춘다
+    send = [n for n in send
+            if n not in splice(text, {m: "" for m in send}, {p.page_num: p.raw_text for p in pages})[1]["skipped"]]
     pdf = find_pdf(md_path, meta) if not skip else None
     if not skip and not want:
         skip = "대상 없음(표·그림 감지 기록이 있는 쪽이 없음)"

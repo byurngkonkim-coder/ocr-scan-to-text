@@ -182,12 +182,13 @@ def summary_html() -> str:
                 ' <b>선택 파일 일괄 처리</b>를 누르세요.</div>')
     from core import config
     done = sum(j.state in ("완료", "실패", "중단", "취소") for j in jobs)
-    running = [f"{j.path.name} {_fmt_sec(time.time() - j.started)}" for j in jobs
-               if j.state == "처리 중" and j.started]
+    # 파일 이름은 바로 아래 목록에 있다 — 여기는 건수와 가장 오래 걸린 시간만(이름까지 넣으면 좁은 칸에서 4줄로 접힌다)
+    started = [j.started for j in jobs if j.state == "처리 중" and j.started]
+    running = f"{len(started)}건 · {_fmt_sec(time.time() - min(started))}" if started else ""
     hold = (" · ① 탭 처리가 끝나면 다음 파일을 시작합니다"
             if direct_running.is_set() and any(j.state == "대기" for j in jobs) else "")
     return (f"<div><b>대기열 {done}/{len(jobs)}</b> 끝남 · 동시 {config.get_batch_workers()}건"
-            + (f" · 처리 중 {html.escape(' / '.join(running))}" if running else "")
+            + (f" · 처리 중 {running}" if running else "")
             + f" — 브라우저를 닫아도 처리는 계속됩니다.{hold}</div>")
 
 
