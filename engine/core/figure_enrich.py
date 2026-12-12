@@ -306,7 +306,10 @@ def splice(text: str, new_pages: dict[int, str], raw: dict[int, str],
             skipped[no] = "쪽 표지 없음"
             continue
         nxt = marks[k + 1][0] if k + 1 < len(marks) else last_page + 1
-        between = [n for n in range(no + 1, nxt) if len(_norm(raw.get(n, ""))) >= _ANCHOR_MIN]
+        # 표 기록도 본다 — 표만 있는 쪽은 판독 원문이 자리표시뿐이라 표지가 없고 표가 이 구간에 들어 있다
+        # (실물: 서술편 235·406쪽, 매킨지 110쪽 — 앞 쪽을 바꾸며 표 29줄이 사라짐)
+        between = [n for n in range(no + 1, nxt)
+                   if len(_norm(_TOKEN_RE.sub("", "\n".join([raw.get(n, ""), *figs.get(n, [])])))) >= _ANCHOR_MIN]
         if between:
             skipped[no] = f"뒤 쪽({between[0]}쪽) 표지가 없어 구간에 그 쪽 글이 섞여 있음"
             continue
@@ -387,7 +390,8 @@ def plan(md_path: Path | str) -> dict:
     send = [n for n in want if n in marked and str(n) not in cache]
     # 뒤 쪽 글이 섞여 못 바꾸는 쪽은 실행 때도 보내지 않는다 — 세는 수와 실제 전송 수를 맞춘다
     send = [n for n in send
-            if n not in splice(text, {m: "" for m in send}, {p.page_num: p.raw_text for p in pages})[1]["skipped"]]
+            if n not in splice(text, {m: "" for m in send}, {p.page_num: p.raw_text for p in pages},
+                               {p.page_num: p.figures for p in pages})[1]["skipped"]]
     pdf = find_pdf(md_path, meta) if not skip else None
     if not skip and not want:
         skip = "대상 없음(표·그림 감지 기록이 있는 쪽이 없음)"
@@ -456,7 +460,7 @@ def enrich(md_path: Path | str, backup_dir: Path | None = None, progress=None, o
             todo.append(n)
     # 뒤 쪽 글이 섞인 구간은 보내기 전에 걸러 요금을 쓰지 않는다
     _, dry = splice(md_path.read_text(encoding="utf-8"), {n: "" for n in todo},
-                    {p.page_num: p.raw_text for p in pages})
+                    {p.page_num: p.raw_text for p in pages}, {p.page_num: p.figures for p in pages})
     row["skipped"].update(dry["skipped"])
     todo = [n for n in todo if n not in dry["skipped"]]
     pdf = (pdf or find_pdf(md_path, meta)) if todo else None

@@ -144,6 +144,24 @@ def test_segment_swallowing_next_page_is_skipped(tmp_path, monkeypatch):
     assert len(calls) == 0 and md.read_text(encoding="utf-8") == text and 5 in row["skipped"]
 
 
+def test_table_only_page_without_mark_is_not_swallowed(tmp_path, monkeypatch):
+    """표만 있는 쪽은 판독 원문이 자리표시뿐이라 쪽 표지가 없고 표가 앞 구간에 들어 있다 — 앞 쪽을 바꾸면
+    그 표가 사라진다(실물: 서술편 235·406쪽, 매킨지 110쪽 표 29줄). 표 기록도 '뒤 쪽 글'로 보고 건너뛴다."""
+    md, calls = _env(tmp_path, monkeypatch, [_resp(_G6)])
+    table7 = "| 품목 | 단가 | 수량 |\n| --- | --- | --- |\n| 원단 | 300 | 50 |"
+    text = _MD.replace(f"[p.7]\n{_S7}\n", f"{table7}\n")
+    md.write_text(text, encoding="utf-8")
+    pages = _pages()
+    pages[2].raw_text, pages[2].figures = "⟨TABLE:7-1⟩", [f"[표 1]\n{table7}"]
+    page_store.save(storage_manager.page_file_path(md), pages, {"source": "책_저자.pdf", "total_pages": 9})
+    assert figure_enrich.plan(md)["to_send"] == 0
+    row = figure_enrich.enrich(md)
+    assert len(calls) == 0 and md.read_text(encoding="utf-8") == text and 6 in row["skipped"]
+    # 보관분이 이미 있어도(고치기 전에 받은 쪽) 다시 끼울 때 표를 지우지 않는다
+    figure_enrich._write_cache(md, {"6": {"md": _G6}})
+    assert table7 in figure_enrich.apply_cached(text, md)[0]
+
+
 def test_plan_counts_pages_to_send(tmp_path, monkeypatch):
     md, calls = _env(tmp_path, monkeypatch, [_resp(_G6)], figs=(6, 7))
     p = figure_enrich.plan(md)
