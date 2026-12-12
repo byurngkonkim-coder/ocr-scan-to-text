@@ -28,7 +28,7 @@ from core import rapidocr_engine, char_normalizer, postprocessor, writer
 # 기존 호출부 호환을 위해 claude_vision 이름으로 import 한다.
 from core import vision as claude_vision
 from core import spellcheck, figure_detector, llm_corrector, user_typos, reclean, typo_suspects, review_log
-from core import remake_md, page_store
+from core import remake_md, page_store, figure_enrich
 from core import config, usage_tracker, blank_detector, storage_manager
 from core import text_cleaner
 from core import pdf_text_layer
@@ -729,6 +729,75 @@ def _remake_run(names):
                      f"{html.escape(r['toc'])}{extra}</li>")
     yield (f"<div class='note ok'>다시 만들기 {len(names)}개<ul>{''.join(lines)}</ul>"
            f"<div>원본 보관: {html.escape(str(backup))}</div></div>")
+
+
+# ── 표·도식 보강 (intent 2026-12-12) — 표·도식이 있는 쪽만 Gemini 로 다시 받아 그 쪽을 바꿔 넣는다 ──
+
+_ENRICH_BTN = "전송하고 보강 실행 ▶"
+
+
+def _enrich_choices() -> list[str]:
+    return [r["path"].name for r in remake_md.list_targets(RESULTS_DIR)
+            if not r["skip"] and r["path"].suffix.lower() == ".md"]
+
+
+def _enrich_count(names):
+    """실행 전 확인 — 고른 책에서 구글(Gemini)로 나갈 쪽 수를 먼저 보여 준다. 쪽 그림 전체(본문 포함)가 전송되므로
+    세어 본 목록 그대로일 때만 실행 버튼이 켜진다."""
+    off = gr.update(value=_ENRICH_BTN, interactive=False)
+    if not names:
+        return "<div class='note info'>보강할 결과를 먼저 고르세요.</div>", [], off
+    if not figure_enrich.gemini_vision.is_available():
+        return ("<div class='note info'>Gemini API 키가 없거나 요금·인증 오류로 막혀 있습니다 — "
+                "③ 엔진 · API 키 탭을 확인하세요.</div>"), [], off
+    lines, books, total = [], [], 0
+    for name in names:
+        p = figure_enrich.plan(RESULTS_DIR / name)
+        if p["skip"]:
+            lines.append(f"<li>{html.escape(name)} — 건너뜀: {html.escape(p['skip'])}</li>")
+            continue
+        kept = p["targets"] - p["to_send"]
+        lines.append(f"<li>{html.escape(name)} — 표·도식 쪽 {p['targets']}쪽 · 보낼 쪽 {p['to_send']}쪽"
+                     + (f" (이미 받았거나 쪽 표지가 없는 {kept}쪽 제외)" if kept else "") + "</li>")
+        books.append(name)
+        total += p["to_send"]
+    if not books:
+        return f"<div class='note info'>보강할 대상이 없습니다<ul>{''.join(lines)}</ul></div>", [], off
+    head = (f"책 {len(books)}권 · {total}쪽의 쪽 그림(본문 포함)과 읽은 글자를 구글(Gemini)로 보냅니다. "
+            f"쪽당 약 11초, 요금이 듭니다." if total else
+            f"책 {len(books)}권 — 새로 보낼 쪽은 없습니다(받아 둔 보관분만 다시 끼웁니다).")
+    return (f"<div class='note info'>{head}<ul>{''.join(lines)}</ul></div>", books,
+            gr.update(value=f"{total}쪽 {_ENRICH_BTN}" if total else "보관분 다시 끼우기 ▶", interactive=True))
+
+
+def _enrich_run(names, counted):
+    off = gr.update(value=_ENRICH_BTN, interactive=False)
+    if not counted or set(counted) - set(names or []):
+        yield "<div class='note info'>고른 책이 바뀌었습니다 — '보낼 쪽 세기'를 다시 누르세요.</div>", [], off
+        return
+    figure_enrich.stop.clear()
+    backup = figure_enrich.BACKUP_ROOT / f"표도식보강_{time.strftime('%Y%m%d_%H%M%S')}"
+    lines = []
+    for i, name in enumerate(counted, 1):
+        yield (f"<div class='note info'>보강 중 {i}/{len(counted)} — {html.escape(name)} "
+               f"(쪽마다 받아 두므로 멈춰도 다음에 이어서 합니다)</div>", [], off)
+        if figure_enrich.stop.is_set():
+            lines.append(f"<li>{html.escape(name)} — 중단으로 시작하지 않음</li>")
+            continue
+        try:
+            r = figure_enrich.enrich(RESULTS_DIR / name, backup)
+        except Exception as e:   # 한 권 실패로 나머지를 멈추지 않는다 — 원본은 바꾸기 전에 _백업 에 있다
+            lines.append(f"<li>{html.escape(name)} — ⚠ 실패: {html.escape(f'{type(e).__name__}: {e}')}</li>")
+            continue
+        bits = [r["status"], f"보강 {len(r['done'])}쪽", f"전송 {r['sent']}쪽"]
+        if r["failed"]:
+            bits.append(f"불합격 {len(r['failed'])}쪽(옛 글 그대로): "
+                        + ", ".join(f"{n}쪽 {w}" for n, w in list(r["failed"].items())[:5]))
+        if r["skipped"]:
+            bits.append(f"건너뜀 {len(r['skipped'])}쪽: " + ", ".join(f"{n}쪽" for n in list(r["skipped"])[:12]))
+        lines.append(f"<li>{html.escape(name)} — {html.escape(' · '.join(bits))}</li>")
+    kept = f"<div>원본 보관: {html.escape(str(backup))}</div>" if backup.exists() else ""
+    yield f"<div class='note ok'>표·도식 보강 {len(counted)}권<ul>{''.join(lines)}</ul>{kept}</div>", [], off
 
 
 def _suspect_rows(book):
@@ -2457,6 +2526,21 @@ def build_ui() -> gr.Blocks:
                                 remake_note = gr.HTML("")
                                 remake_list = gr.CheckboxGroup(show_label=False, choices=[], value=[],
                                                                elem_classes="batch-list")
+                                gr.HTML(_step_head(4, "표·도식 보강",
+                                        "표·도식이 있는 쪽만 Gemini 로 다시 받아, 표는 칸 구조대로·도식은 글자 도식(→ ↓ ├─)으로 "
+                                        "바꿔 넣습니다. 그 쪽의 그림 전체(본문 포함)가 구글로 전송되고 요금이 듭니다. "
+                                        "먼저 '보낼 쪽 세기'로 쪽 수를 확인한 뒤 실행하세요. 응답이 이상한 쪽은 고치지 않고, "
+                                        "원본은 _백업 폴더에 보관합니다."))
+                                with gr.Row():
+                                    enrich_count_btn = gr.Button("보낼 쪽 세기", scale=1)
+                                    enrich_run_btn = gr.Button(_ENRICH_BTN, variant="primary", scale=2,
+                                                               interactive=False)
+                                    enrich_stop_btn = gr.Button("중단", size="sm")
+                                    enrich_refresh_btn = gr.Button("새로고침", size="sm")
+                                enrich_note = gr.HTML("")
+                                enrich_counted = gr.State([])
+                                enrich_list = gr.CheckboxGroup(show_label=False, choices=[], value=[],
+                                                               elem_classes="batch-list")
                 batch_timer = gr.Timer(3)
 
             # ══════════════════════════════════════════════════════════════════
@@ -2829,6 +2913,18 @@ def build_ui() -> gr.Blocks:
         remake_refresh_btn.click(fn=_remake_view, outputs=[remake_list])
         remake_all_btn.click(fn=lambda: gr.update(value=[v for _, v in _remake_choices()]), outputs=[remake_list])
         remake_run_btn.click(fn=_remake_run, inputs=[remake_list], outputs=[remake_note])
+        # 표·도식 보강 (intent 2026-12-12) — 세어 본 뒤에만 실행 버튼이 켜진다(구글 전송 확인)
+        _enrich_view = lambda: (gr.update(choices=_enrich_choices(), value=[]), [],     # noqa: E731
+                                gr.update(value=_ENRICH_BTN, interactive=False))
+        enrich_view_io = {"outputs": [enrich_list, enrich_counted, enrich_run_btn]}
+        batch_tab.select(fn=_enrich_view, **enrich_view_io)
+        enrich_refresh_btn.click(fn=_enrich_view, **enrich_view_io)
+        enrich_io = {"outputs": [enrich_note, enrich_counted, enrich_run_btn]}
+        enrich_count_btn.click(fn=_enrich_count, inputs=[enrich_list], **enrich_io)
+        enrich_run_btn.click(fn=_enrich_run, inputs=[enrich_list, enrich_counted], **enrich_io)
+        enrich_stop_btn.click(fn=lambda: (figure_enrich.stop.set(),
+                                          "<div class='note info'>지금 보내는 쪽까지만 받고 멈춥니다…</div>")[1],
+                              outputs=[enrich_note])
         suspect_book.change(fn=_suspect_rows, inputs=[suspect_book], outputs=[suspect_table, suspect_note])
         suspect_add_btn.click(fn=_suspect_register, inputs=[suspect_book, suspect_table],
                               outputs=[suspect_table, suspect_note])

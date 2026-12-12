@@ -55,3 +55,7 @@ engine/poppler/
 # Serena (coding tool) local cache
 .serena/
 **/_백업/move_log_*.tsv
+
+# 표·도식 보강 정답 세트(책 쪽 그림·본문 글자 — 저작물이라 공개 저장소에 올리지 않는다)와 회귀 점검 출력
+engine/tests/data/figure_enrich/
+engine/tests/output/figure_enrich/

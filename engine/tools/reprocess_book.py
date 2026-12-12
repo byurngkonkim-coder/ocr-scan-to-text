@@ -221,8 +221,14 @@ def reprocess(stem: str) -> tuple[Path, dict]:
             md2, k = re.subn(pat, rep, md2)
             subs += k
         out.write_text(md2, encoding="utf-8")
+    # 표·도식 보강을 받아 둔 책은 보관분을 다시 끼운다(Gemini 를 다시 부르지 않는다 — intent 2026-12-12 8절 3)
+    from core import figure_enrich
+    md3, enriched = figure_enrich.apply_cached(out.read_text(encoding="utf-8"), src)
+    if enriched["done"]:
+        out.write_text(md3, encoding="utf-8")
     q = quality(entries, first, out.read_text(encoding="utf-8"))
     return out, {"note": note, "logs": logs, "book_info": bool(info), "subs": subs, "tables": tables, "quality": q,
+                 "enriched": enriched,
                  "from_pages": page_pages is not None}
 
 
@@ -246,6 +252,8 @@ if __name__ == "__main__":
     print(rep["note"])
     if rep["tables"]:
         print("표 다시 넣기:", rep["tables"])
+    if rep["enriched"]["done"] or rep["enriched"]["skipped"]:
+        print(f"표·도식 보강 다시 끼움: {len(rep['enriched']['done'])}쪽 · 못 끼운 쪽 {rep['enriched']['skipped']}")
     for line in rep["logs"]:
         print(line)
     q = rep["quality"]

@@ -160,6 +160,11 @@ def remake(path: Path, backup_dir: Path | None = None) -> dict:
     info = {"name": name or _STAMP_RE.sub("", path.stem), "pages": total}
     txt, md = ocr_gradio._structured_texts(body, {"toc_entries": entries, "toc_note": note}, OutputFormat.TXT,
                                            row["logs"], pages, info)
+    # 표·도식 보강을 받아 둔 책은 보관분을 다시 끼운다 — 위에서 본문을 다시 다듬으며 표·도식 줄이 흐트러진다
+    from core import figure_enrich
+    md, rep = figure_enrich.apply_cached(md, md_path)
+    if rep["done"]:
+        row["logs"].append(f"표·도식 보강 보관분 {len(rep['done'])}쪽 다시 끼움")
     backup_dir = backup_dir or BACKUP_ROOT / f"재변환_{time.strftime('%Y%m%d_%H%M%S')}"
     backup_dir.mkdir(parents=True, exist_ok=True)
     for p in (md_path, txt_path):
