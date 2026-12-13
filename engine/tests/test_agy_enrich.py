@@ -100,3 +100,32 @@ def test_running_is_none_when_process_ended(tmp_path, monkeypatch):
     agy_enrich.STATE.write_text('{"pid": 5, "log": "x.log", "total": 1}', encoding="utf-8")
     monkeypatch.setattr(agy_enrich, "_alive", lambda pid: False)
     assert agy_enrich.running() is None
+
+
+def test_bundles_share_one_conversation_up_to_page_cap(tmp_path, monkeypatch):
+    """묶음마다 새 대화창을 열지 않는다 — 한 대화에 CONV_PAGES 쪽까지 이어 보내고, 넘으면 새 대화(사용자 요청 2026-12-13)."""
+    import json as _j
+    calls = []
+
+    class Fake:
+        ADVISOR_NOTE = ""
+
+        def agentapi(self, cmd, *args):
+            calls.append(cmd)
+            return _j.dumps({"response": {"newConversation": {"conversationId": f"c{len(calls)}"}}})
+
+        def steps(self, conv, name="transcript.jsonl"):
+            return [{}], 0
+
+        def reply_if_done(self, conv, base, followup, now):
+            return "답"
+
+    monkeypatch.setattr(agy_enrich, "_agy", lambda: Fake())
+    monkeypatch.setattr(agy_enrich.time, "sleep", lambda s: None)
+    monkeypatch.setattr(agy_enrich, "CONV_PAGES", 60)
+    agy_enrich._CONV.update(id=None, pages=0)
+    q = tmp_path / "q.md"
+    q.write_text("".join(f"--- 쪽 ID: p{n} ---\n" for n in range(30)), encoding="utf-8")
+    for _ in range(3):
+        agy_enrich.ask_agy(q, "flash")
+    assert calls == ["new-conversation", "send-message", "new-conversation"]

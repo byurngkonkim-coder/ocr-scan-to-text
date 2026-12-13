@@ -76,22 +76,42 @@ def _agy():
     return mod
 
 
+CONV_PAGES = 60   # 대화창 하나에 이어 보낼 쪽 수 — 넘으면 새 대화(대화가 길수록 매 질문이 앞 그림까지 다시 읽어 한도를 빨리 쓴다)
+_CONV = {"id": None, "pages": 0}
+_FOLLOW = "앞에서 옮긴 쪽은 다시 쓰지 말고, 이번 메시지의 쪽만 같은 형식으로 옮겨 주세요.\n\n"
+
+
 def ask_agy(prompt_file: Path, model: str) -> str:
-    """Antigravity 에 새 대화로 묻고 답 글을 돌려준다(agy.py 의 통로·완료 판정을 그대로 쓰고 기다리는 시간만 늘린다).
-    앱이 꺼져 있거나 시간 안에 답이 없으면 RuntimeError — 남은 묶음을 보내지 않는다."""
+    """Antigravity 에 묻고 답 글을 돌려준다(agy.py 의 통로·완료 판정을 그대로 쓰고 기다리는 시간만 늘린다).
+    대화창은 CONV_PAGES 쪽까지 이어 쓴다(사용자 요청 2026-12-13 — 묶음마다 창이 생기던 것).
+    앱이 꺼져 있거나 시간 안에 답이 없으면 RuntimeError — 그 대화는 버리고 다음엔 새 대화로."""
     agy = _agy()
+    text = prompt_file.read_text(encoding="utf-8")
+    pages = text.count("--- 쪽 ID:") or 1
+    conv, base = _CONV["id"], 0
+    if conv and _CONV["pages"] + pages > CONV_PAGES:
+        conv = None
     try:
-        out = json.loads(agy.agentapi("new-conversation", f"--model={model}", "--title=OCR 표·도식 보강",
-                                      "--", agy.ADVISOR_NOTE + prompt_file.read_text(encoding="utf-8")))
+        if conv:
+            s, _ = agy.steps(conv)
+            base = len(s or [])
+            agy.agentapi("send-message", conv, _FOLLOW + text)
+        else:
+            out = json.loads(agy.agentapi("new-conversation", f"--model={model}", "--title=OCR 표·도식 보강",
+                                          "--", agy.ADVISOR_NOTE + text))
+            conv = out["response"]["newConversation"]["conversationId"]
+            _CONV.update(id=conv, pages=0)
     except SystemExit as e:
+        _CONV.update(id=None, pages=0)
         raise RuntimeError(str(e)) from None
-    conv = out["response"]["newConversation"]["conversationId"]
     deadline = time.time() + WAIT_MIN * 60
     while time.time() < deadline:
         time.sleep(3)
-        reply = agy.reply_if_done(conv, 0, False, time.time())
+        reply = agy.reply_if_done(conv, base, base > 0, time.time())
         if reply:
+            _CONV["pages"] += pages
             return reply + f"\n\n[conversation: {conv}]"
+    _CONV.update(id=None, pages=0)
     raise RuntimeError(f"{WAIT_MIN}분 안에 답이 없음 [conversation: {conv}]")
 
 
@@ -264,8 +284,10 @@ def main(argv=None):
     ap.add_argument("--books", type=int, default=0, help="앞에서부터 이만큼만(0 = 전부)")
     ap.add_argument("--dry-run", action="store_true", help="묶음만 세고 보내지 않는다")
     ap.add_argument("--wait", type=int, default=WAIT_MIN, help="묶음 하나의 답을 기다리는 분")
+    ap.add_argument("--conv-pages", type=int, default=CONV_PAGES, help="대화창 하나에 이어 보낼 쪽 수")
     a = ap.parse_args(argv)
     globals()["WAIT_MIN"] = a.wait
+    globals()["CONV_PAGES"] = a.conv_pages
     mds = []
     for p in map(Path, a.paths):
         mds += sorted(p.glob("*.md")) if p.is_dir() else [p]
