@@ -203,6 +203,67 @@ def test_two_files_processed_at_the_same_time(monkeypatch, tmp_path):
     assert took < 1.4          # 차례로면 1.5초+, 둘씩이면 약 1.0초
 
 
+def test_file_added_while_one_runs_starts_at_once(monkeypatch, tmp_path):
+    """작업자 2개 — 한 건 처리 중에 넣은 파일도 바로 시작한다(대기 수만 세면 차례로 밀렸다, Gemini 검토 2026-12-13)."""
+    monkeypatch.setattr(config, "get_batch_workers", lambda: 2)
+    order = []
+    monkeypatch.setattr(ocr_gradio, "process_full", _fake_process(order, delay=0.8))
+    br.submit([tmp_path / "a.pdf"], (), {})
+    time.sleep(0.2)
+    br.submit([tmp_path / "b.pdf"], (), {})
+    time.sleep(0.3)
+    assert [j.state for j in br._jobs] == ["처리 중", "처리 중"]
+
+
+def test_same_file_twice_in_one_submit_queued_once(monkeypatch, tmp_path):
+    monkeypatch.setattr(ocr_gradio, "process_full", _fake_process([], delay=0.3))
+    a = tmp_path / "a.pdf"
+    assert br.submit([a, a], (), {}) == 1
+
+
+def test_resubmitted_file_waits_until_cancelled_run_ends(monkeypatch, tmp_path):
+    """취소 직후 같은 파일을 다시 넣어도, 앞 실행이 멈추기 전에는 같은 파일을 둘이 함께 처리하지 않는다."""
+    monkeypatch.setattr(config, "get_batch_workers", lambda: 2)
+    live, most = [0], [0]
+
+    def process_full(file_obj, *args, progress=None, **kwargs):
+        live[0] += 1
+        most[0] = max(most[0], live[0])
+        try:
+            for _ in range(6):
+                time.sleep(0.1)
+                yield ("", "구간", "", None, None, None)
+            yield ("", "완료", "", f"{file_obj.name}.txt", None, None)
+        finally:
+            live[0] -= 1
+    monkeypatch.setattr(ocr_gradio, "process_full", process_full)
+    a = tmp_path / "a.pdf"
+    br.submit([a], (), {})
+    time.sleep(0.15)
+    br.cancel([br._jobs[0].id])
+    br.submit([a], (), {})
+    _wait_idle()
+    assert most[0] == 1
+
+
+def test_worker_leaving_after_stop_is_not_counted_as_alive(monkeypatch, tmp_path):
+    """전체 중단으로 빠져나가는 작업자는 명단에서 빠진다 — 남아 있으면 곧 넣은 파일이 영원히 '대기'였다."""
+    monkeypatch.setattr(ocr_gradio, "process_full", _fake_process([], delay=0.2))
+    br.submit([tmp_path / "a.pdf"], (), {})
+    time.sleep(0.05)
+    br.stop()
+    _join_workers()
+    assert br._workers == []
+
+
+def test_status_table_cuts_note_before_escaping(monkeypatch, tmp_path):
+    j = br.Job(tmp_path / "a.pdf", (), {})
+    j.state, j.detail = "실패", "가" * 138 + "&B"
+    br._jobs.append(j)
+    html_out = br.status_html()
+    assert "가" * 138 + "&amp;B<" in html_out          # 자른 뒤 이스케이프 — '&a' 처럼 반쪽 기호가 남지 않는다
+
+
 def test_list_inputs_marks_done_by_result_name(monkeypatch, tmp_path):
     inp, out = tmp_path / "in", tmp_path / "out"
     inp.mkdir()

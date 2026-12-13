@@ -74,18 +74,21 @@ def submit(paths, args: tuple, kwargs: dict) -> int:
         for p in map(Path, paths):
             if p not in active:
                 _jobs.append(Job(p, tuple(args), dict(kwargs)))
+                active.add(p)          # 한 번에 같은 파일을 두 번 넘겨도 한 번만
                 added += 1
-        _start_workers()
+        if added:
+            _start_workers()
     return added
 
 
 def _start_workers() -> None:
-    """잠금 안에서 부른다 — 전체 중단 표시를 풀고 대기 수만큼(최대 batch_workers) 작업자를 띄운다."""
+    """잠금 안에서 부른다 — 전체 중단 표시를 풀고 할 일 수만큼(최대 batch_workers) 작업자를 띄운다.
+    할 일 = 대기 + 처리 중 — 대기만 세면 한 건 처리 중에 넣은 파일이 빈 작업자 자리가 있어도 차례로 밀렸다."""
     from core import config
     _stop.clear()
     _workers[:] = [w for w in _workers if w.is_alive()]
-    waiting = sum(j.state == "대기" for j in _jobs)
-    while len(_workers) < min(config.get_batch_workers(), waiting):
+    need = sum(j.state in ("대기", "처리 중") for j in _jobs)
+    while len(_workers) < min(config.get_batch_workers(), need):
         w = threading.Thread(target=_run, daemon=True, name=f"batch-runner-{len(_workers) + 1}")
         _workers.append(w)
         w.start()
@@ -194,8 +197,8 @@ def summary_html() -> str:
 
 def stop() -> None:
     """처리 중인 파일을 멈추고 남은 대기를 취소한다(이미 정제된 구간은 02_결과 *_정제중 에 남음)."""
-    _stop.set()
-    with _lock:
+    with _lock:   # 표시도 잠금 안에서 — 밖에서 먼저 세우면 막 넣은 새 파일까지 '취소'로 바뀌었다
+        _stop.set()
         for j in _jobs:
             if j.state == "대기":
                 j.state = "취소"
@@ -211,7 +214,10 @@ def clear_finished() -> None:
 def _claim_job() -> Job | None:
     """다음 대기 파일을 '처리 중'으로 바꿔 가져온다 — 작업자 둘이 같은 파일을 잡지 않게 잠금 안에서."""
     with _lock:
-        job = None if _stop.is_set() else next((j for j in _jobs if j.state == "대기"), None)
+        # 같은 파일이 아직 처리 중이면(취소 직후 다시 넣은 경우) 그 파일은 건너뛴다 — 둘이 같은 결과 파일을 쓴다
+        running = {j.path for j in _jobs if j.state == "처리 중"}
+        job = None if _stop.is_set() else next(
+            (j for j in _jobs if j.state == "대기" and j.path not in running), None)
         if job is not None:
             job.state, job.started = "처리 중", time.time()
         else:
@@ -223,6 +229,17 @@ def _claim_job() -> Job | None:
 
 
 def _run() -> None:
+    try:
+        _work()
+    finally:
+        # 전체 중단으로 빠져나갈 때도 명단에서 뺀다 — _claim_job 을 거치지 않고 끝나면 '살아 있는 작업자'로
+        # 남아, 끝나기 직전에 넣은 파일에 새 작업자가 안 떠 영원히 '대기'였다(Gemini 검토 2026-12-13)
+        me = threading.current_thread()
+        with _lock:
+            _workers[:] = [w for w in _workers if w is not me]
+
+
+def _work() -> None:
     from ocr_gradio import process_full     # 순환 import 방지 — 실행 시점에 가져온다
     from core import config
     while not _stop.is_set():
@@ -412,7 +429,7 @@ def status_html() -> str:
         if j.state == "완료" and j.detail:
             note = f"⚠ {j.detail} · {j.result}"
         rows.append(f"<tr><td>{icon.get(j.state, '')} {j.state}</td><td>{html.escape(j.path.name)}</td>"
-                    f"<td>{took}</td><td style='color:#6f6962'>{html.escape(note)[:140]}</td></tr>")
+                    f"<td>{took}</td><td style='color:#6f6962'>{html.escape((note or '')[:140])}</td></tr>")
     from core import config
     waiting = any(j.state == "대기" for j in jobs)
     hold = " · ① 탭 처리가 끝나면 다음 파일을 시작합니다" if direct_running.is_set() and waiting else ""

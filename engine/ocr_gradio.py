@@ -770,34 +770,87 @@ def _enrich_count(names):
             gr.update(value=f"{total}쪽 {_ENRICH_BTN}" if total else "보관분 다시 끼우기 ▶", interactive=True))
 
 
+def _enrich_unenriched() -> list[str]:
+    """'보강 안 한 것 모두 선택' — 받아 둔 보관분(_재처리/_표도식/이름.json)이 없는 결과, 그리고 보관분이 있어도
+    중간에 멈춰 보낼 쪽이 남은 결과(Gemini 검토 2026-12-13). 쪽 세기는 보관분이 있는 책만 한다(로컬, 빠름)."""
+    out = []
+    for n in _enrich_choices():
+        if not figure_enrich.cache_path(RESULTS_DIR / n).exists():
+            out.append(n)
+            continue
+        p = figure_enrich.plan(RESULTS_DIR / n)
+        if not p["skip"] and p["to_send"] > 0:
+            out.append(n)
+    return out
+
+
+def _enrich_alive() -> bool:
+    """앞 보강 스레드가 아직 쪽을 받는 중인가 — 그 사이 새로 시작하면 멈춤 표시가 풀려 앞 실행이 끝까지 보낸다."""
+    return any(t.name == "figure-enrich" and t.is_alive() for t in threading.enumerate())
+
+
+def _enrich_table(rows: dict, done: bool = False, tail: str = "") -> str:
+    """파일별 진행 표 — 책 이름 · 상태(대기 / 진행 중 n/m쪽 / 결과 / 실패)."""
+    body = "".join(f"<tr><td>{html.escape(n)}</td><td>{html.escape(s)}</td></tr>" for n, s in rows.items())
+    left = sum(1 for s in rows.values() if s == "대기" or s.startswith("진행 중"))
+    head = f"표·도식 보강 {len(rows)}권" + ("" if done else f" — 남은 책 {left}권 (쪽마다 받아 두므로 멈춰도 다음에 이어서 합니다)")
+    return (f"<div class='note {'ok' if done else 'info'}'>{head}"
+            f"<table><tr><th>책</th><th>상태</th></tr>{body}</table>{tail}</div>")
+
+
 def _enrich_run(names, counted):
     off = gr.update(value=_ENRICH_BTN, interactive=False)
-    if not counted or set(counted) - set(names or []):
-        yield "<div class='note info'>고른 책이 바뀌었습니다 — '보낼 쪽 세기'를 다시 누르세요.</div>", [], off
+    # 센 뒤에 더 고른 책이 있으면(건너뜀 책 빼고) 말없이 빠지지 않게 다시 세게 한다(Gemini 검토 2026-12-13)
+    added = set(names or []) - set(counted or [])
+    if (not counted or set(counted) - set(names or [])
+            or any(not figure_enrich.plan(RESULTS_DIR / n)["skip"] for n in added)):
+        yield "<div class='note info'>고른 책이 바뀌었습니다 — 쪽 수를 다시 센 뒤 실행하세요.</div>", [], off
+        return
+    if _enrich_alive():
+        yield ("<div class='note info'>앞 보강이 보내던 쪽을 마무리하는 중입니다 — 잠시 뒤 다시 누르세요.</div>",
+               counted, gr.update())
         return
     figure_enrich.stop.clear()
     backup = figure_enrich.BACKUP_ROOT / f"표도식보강_{time.strftime('%Y%m%d_%H%M%S')}"
-    lines = []
-    for i, name in enumerate(counted, 1):
-        yield (f"<div class='note info'>보강 중 {i}/{len(counted)} — {html.escape(name)} "
-               f"(쪽마다 받아 두므로 멈춰도 다음에 이어서 합니다)</div>", [], off)
+    rows = {n: "대기" for n in counted}
+    for name in counted:
         if figure_enrich.stop.is_set():
-            lines.append(f"<li>{html.escape(name)} — 중단으로 시작하지 않음</li>")
+            rows[name] = "중단으로 시작하지 않음"
             continue
+        box, state = {}, {"i": 0, "n": 0}
+
+        def work(name=name, box=box, state=state):
+            try:
+                box["r"] = figure_enrich.enrich(RESULTS_DIR / name, backup,
+                                                progress=lambda i, n: state.update(i=i, n=n))
+            except Exception as e:   # 한 권 실패로 나머지를 멈추지 않는다 — 원본은 바꾸기 전에 _백업 에 있다
+                box["e"] = f"{type(e).__name__}: {e}"
+
+        t = threading.Thread(target=work, name="figure-enrich", daemon=True)
+        t.start()
         try:
-            r = figure_enrich.enrich(RESULTS_DIR / name, backup)
-        except Exception as e:   # 한 권 실패로 나머지를 멈추지 않는다 — 원본은 바꾸기 전에 _백업 에 있다
-            lines.append(f"<li>{html.escape(name)} — ⚠ 실패: {html.escape(f'{type(e).__name__}: {e}')}</li>")
+            while True:
+                rows[name] = f"진행 중 {state['i']}/{state['n'] or '?'}쪽"
+                yield _enrich_table(rows), [], off
+                t.join(2.0)
+                if not t.is_alive():
+                    break
+        finally:
+            if t.is_alive():     # 화면을 닫거나 실행이 취소되면 — 보내던 쪽까지만 받고 멈춘다
+                figure_enrich.stop.set()
+        if "e" in box:
+            rows[name] = f"⚠ 실패 — {box['e']}"
             continue
+        r = box["r"]
         bits = [r["status"], f"보강 {len(r['done'])}쪽", f"전송 {r['sent']}쪽"]
         if r["failed"]:
             bits.append(f"불합격 {len(r['failed'])}쪽(옛 글 그대로): "
                         + ", ".join(f"{n}쪽 {w}" for n, w in list(r["failed"].items())[:5]))
         if r["skipped"]:
-            bits.append(f"건너뜀 {len(r['skipped'])}쪽: " + ", ".join(f"{n}쪽" for n in list(r["skipped"])[:12]))
-        lines.append(f"<li>{html.escape(name)} — {html.escape(' · '.join(bits))}</li>")
+            bits.append(f"건너뜀 {len(r['skipped'])}쪽")
+        rows[name] = " · ".join(bits)
     kept = f"<div>원본 보관: {html.escape(str(backup))}</div>" if backup.exists() else ""
-    yield f"<div class='note ok'>표·도식 보강 {len(counted)}권<ul>{''.join(lines)}</ul>{kept}</div>", [], off
+    yield _enrich_table(rows, done=True, tail=kept), [], off
 
 
 def _suspect_rows(book):
@@ -1761,11 +1814,20 @@ def _with_enrich(gen, enrich_on, file_obj):
         return
     uploads = {Path(f.name).name: Path(f.name) for f in _as_file_list(file_obj)
                if str(f.name).lower().endswith(".pdf")}
+    if _enrich_alive():
+        yield (bar, status + "\n   표·도식 보강: 건너뜀 — 앞 보강이 아직 마무리 중입니다(교정 탭에서 다시 실행).",
+               preview, out, cont, imgs)
+        return
     figure_enrich.stop.clear()
     notes = []
     for md in mds:
-        _, meta, _ = figure_enrich._load(md)
-        pdf = uploads.get(meta.get("source")) or (next(iter(uploads.values())) if len(uploads) == 1 else None)
+        try:     # 결과 파일을 못 읽어도 이미 끝난 처리 결과를 가리지 않게(Gemini 검토 2026-12-13)
+            _, meta, _ = figure_enrich._load(md)
+            pdf = (uploads.get((meta or {}).get("source"))
+                   or (next(iter(uploads.values())) if len(uploads) == 1 else None))
+        except Exception as e:
+            notes.append(f"   표·도식 보강({md.name}): ⚠ 실패 — {type(e).__name__}: {e}")
+            continue
         box, state = {}, {"i": 0, "n": 0}
 
         def work(md=md, pdf=pdf, box=box, state=state):
@@ -2566,13 +2628,16 @@ def build_ui() -> gr.Blocks:
                                 gr.HTML(_step_head(4, "표·도식 보강",
                                         "처리가 끝난 결과에서 표·도식이 있는 쪽만 Gemini 로 다시 받아, 표는 칸 구조대로·도식은 "
                                         "글자 도식(→ ↓ ├─)으로 바꿔 넣습니다. 일괄 처리와 달리 그 쪽의 그림 전체(본문 포함)가 "
-                                        "구글로 전송되고 요금이 듭니다. 먼저 '보낼 쪽 세기'로 쪽 수를 확인한 뒤 실행하세요. "
+                                        "구글로 전송되고 요금이 듭니다. 책을 고르면 보낼 쪽 수가 바로 나오니 확인한 뒤 실행하세요. "
                                         "응답이 이상한 쪽은 고치지 않고, 원본은 _백업 폴더에 보관합니다."))
                                 with gr.Row():
-                                    enrich_count_btn = gr.Button("보낼 쪽 세기", scale=1)
                                     enrich_run_btn = gr.Button(_ENRICH_BTN, variant="primary", scale=2,
                                                                interactive=False)
                                     enrich_stop_btn = gr.Button("중단", size="sm")
+                                with gr.Row():
+                                    enrich_pick_btn = gr.Button("보강 안 한 것 모두 선택", size="sm")
+                                    enrich_all_btn = gr.Button("전체 선택", size="sm")
+                                    enrich_none_btn = gr.Button("선택 해제", size="sm")
                                     enrich_refresh_btn = gr.Button("새로고침", size="sm")
                                 enrich_note = gr.HTML("")
                                 enrich_counted = gr.State([])
@@ -2990,14 +3055,17 @@ def build_ui() -> gr.Blocks:
         remake_refresh_btn.click(fn=_remake_view, outputs=[remake_list])
         remake_all_btn.click(fn=lambda: gr.update(value=[v for _, v in _remake_choices()]), outputs=[remake_list])
         remake_run_btn.click(fn=_remake_run, inputs=[remake_list], outputs=[remake_note])
-        # 표·도식 보강 (intent 2026-12-12) — 세어 본 뒤에만 실행 버튼이 켜진다(구글 전송 확인)
+        # 표·도식 보강 (intent 2026-12-12) — 고르면 그 자리에서 쪽을 세고, 세어 본 목록일 때만 실행 버튼이 켜진다
         _enrich_view = lambda: (gr.update(choices=_enrich_choices(), value=[]), [],     # noqa: E731
                                 gr.update(value=_ENRICH_BTN, interactive=False))
         enrich_view_io = {"outputs": [enrich_list, enrich_counted, enrich_run_btn]}
         batch_tab.select(fn=_enrich_view, **enrich_view_io)
         enrich_refresh_btn.click(fn=_enrich_view, **enrich_view_io)
         enrich_io = {"outputs": [enrich_note, enrich_counted, enrich_run_btn]}
-        enrich_count_btn.click(fn=_enrich_count, inputs=[enrich_list], **enrich_io)
+        enrich_list.change(fn=_enrich_count, inputs=[enrich_list], trigger_mode="always_last", **enrich_io)
+        enrich_pick_btn.click(fn=lambda: gr.update(value=_enrich_unenriched()), outputs=[enrich_list])
+        enrich_all_btn.click(fn=lambda: gr.update(value=_enrich_choices()), outputs=[enrich_list])
+        enrich_none_btn.click(fn=lambda: gr.update(value=[]), outputs=[enrich_list])
         enrich_run_btn.click(fn=_enrich_run, inputs=[enrich_list, enrich_counted], **enrich_io)
         enrich_stop_btn.click(fn=lambda: (figure_enrich.stop.set(),
                                           "<div class='note info'>지금 보내는 쪽까지만 받고 멈춥니다…</div>")[1],

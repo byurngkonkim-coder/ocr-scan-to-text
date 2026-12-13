@@ -270,6 +270,111 @@ def test_infer_chapters_book_parts_gap_and_parts_only():
     assert [e["title"] for e in text_cleaner.infer_chapters(parts)[1]] == ["1부", "2부", "3부", "4부"]
 
 
+def test_infer_chapters_takes_title_from_next_line_after_bare_label():
+    """번호표만 따로 선 줄('1장')은 다음 줄의 짧은 제목을 붙여 '# 1장 수축사회의 시작'으로(수축사회·마케팅리스타트
+    2026-12-13 실측 — 17권이 '# 1장'만 남고 제목이 본문에 묻혔다). 쪽 표지는 건너뛰고 제자리에 둔다.
+    두 줄로 갈린 제목('…행복하게' / '하는 거라고?')·아주 짧은 첫 줄('고객' / '리스타티!')은 둘째 줄까지."""
+    text = "\n\n".join(["1부", "고객", "리스타티!",
+                        "1장", "마케팅, 고객을 행복하게", "하는 거라고?", "고속도로 휴게소, 목적지로 진화하다", _P,
+                        "2장", "[p.13]", "수축사회의 5가지 특징", _P,
+                        "3장", "온전한 나라는 없다", "미국:패권이 위험하다", _P,
+                        "2부", "기업", "4장", "각설하고,", _P, "3부", _P])
+    out, entries = text_cleaner.infer_chapters(text)
+    assert [e["title"] for e in entries] == [
+        "1부 고객 리스타티!", "1장 마케팅, 고객을 행복하게 하는 거라고?", "2장 수축사회의 5가지 특징",
+        "3장 온전한 나라는 없다", "2부 기업", "4장", "3부"]
+    lines = [l for l in out.split("\n") if l]
+    assert lines[:3] == ["# 1부 고객 리스타티!", "## 1장 마케팅, 고객을 행복하게 하는 거라고?",
+                         "고속도로 휴게소, 목적지로 진화하다"]
+    assert "[p.13]" in lines and "수축사회의 5가지 특징" not in lines      # 쪽 표지는 남고 제목 줄은 옮겨 감
+    assert "미국:패권이 위험하다" in lines and "각설하고," in lines         # 절 제목·문장 조각은 그대로
+
+
+def test_infer_chapters_keeps_quote_and_sentence_after_label():
+    """그대로 둬야 하는 예 — 번호표 뒤 인용문(FocalPoint)·문장·다른 번호표는 제목에 붙이지 않는다."""
+    text = "\n\n".join(["제1장", "“목표가 없으면 아무것도 없다”", _P, "제2장", "그는 말했다.", _P,
+                        "제3장", "제4장", _P])
+    out, entries = text_cleaner.infer_chapters(text)
+    assert [e["title"] for e in entries] == ["제1장", "제2장", "제3장", "제4장"]
+    assert "“목표가 없으면 아무것도 없다”" in out.split("\n") and "그는 말했다." in out.split("\n")
+
+
+def test_unnumbered_toc_drops_chapter_titles_when_numbers_restart_per_part():
+    """부마다 장 번호가 1부터 다시 시작하면 '장1' 이 어느 부의 1장인지 모른다 — 장 제목은 쓰지 않는다
+    (2부 1장에 1부 1장 제목이 붙는 것을 막는다, Gemini 검토 2026-12-13). 부 제목은 쓴다."""
+    toc = "차례\n1부 시작\n1장 서막\n2장 출발\n2부 전개\n1장 갈등의 시작\n2장 전환점\n3부 끝\n1장 마무리"
+    assert text_cleaner.unnumbered_toc_titles([toc] + [_BODY] * 20) == {
+        "부1": "1부 시작", "부2": "2부 전개", "부3": "3부 끝"}
+
+
+def test_unnumbered_toc_keeps_chapters_when_body_start_repeats_chapter_one():
+    """차례 다음 쪽(본문 첫 쪽)의 '제1장' 이 같은 번호로 다시 나와도 부가 바뀌지 않았으면 다시 시작이 아니다 —
+    거기서 차례 읽기를 멈춘다(FocalPoint p17~18, 첫 수정이 장 제목을 모두 버린 회귀 2026-12-13)."""
+    toc = "차례\n제1장 습관\n제2장 핵심을찾아집중하라·41\n제3장 삶을단순화하라·56"
+    body = "제1장\n제1장습관이 운명을결정한다I9\n짧은 줄"
+    got = text_cleaner.unnumbered_toc_titles([toc, body] + [_BODY] * 20)
+    assert got["장1"] == "제1장 습관" and got["장2"] == "제2장 핵심을찾아집중하라" and len(got) == 3
+
+
+def test_unnumbered_toc_reads_title_after_label_with_only_punctuation():
+    """'1장.' 처럼 번호표 뒤에 구두점만 있으면 다음 줄이 제목이다(Gemini 검토 2026-12-13)."""
+    toc = "차례\n1장.\n창의적인 갈등\n2장.\n성장의 조건\n3장.\n결정의 기술"
+    assert text_cleaner.unnumbered_toc_titles([toc] + [_BODY] * 20) == {
+        "장1": "1장. 창의적인 갈등", "장2": "2장. 성장의 조건", "장3": "3장. 결정의 기술"}
+
+
+def test_unnumbered_toc_keeps_short_last_page_with_label():
+    """여러 쪽 차례의 마지막 쪽이 두 줄뿐이어도 장 번호표가 있으면 잇는다(Gemini 검토 2026-12-13)."""
+    pages = ["차례\n1장 첫째\n2장 둘째\n3장 셋째\n4장 넷째", "5장\n다섯째"]
+    assert text_cleaner.unnumbered_toc_titles(pages + [_BODY] * 20)["장5"] == "5장 다섯째"
+
+
+def test_unnumbered_toc_titles_read_chapter_titles_without_page_numbers():
+    """쪽번호 없는 차례 쪽 — 장·부 제목만 읽는다(사소한결정이회사를바꾼다 p7·홀라크라시 p12, 2026-12-13 실측).
+    번호표와 제목이 붙어 읽힌 줄('1장창의적인갈등')·번호표만 선 줄 뒤 두 줄 제목('1부' / '흘라크라시란' / '무엇인가')."""
+    short = "차례\n들어가며오직그순간\n1장창의적인갈등\n2장사회적자본이 조직을바꾼다\n3장생각하는일은육체노동이다\n마치며"
+    assert text_cleaner.unnumbered_toc_titles(["표지", short] + [_BODY] * 20) == {
+        "장1": "1장창의적인갈등", "장2": "2장사회적자본이 조직을바꾼다", "장3": "3장생각하는일은육체노동이다"}
+    # 차례가 네 쪽에 걸침(p12~15) — 짧은 줄로만 된 다음 쪽은 이어 읽는다. 본문 쪽에서 멈춘다
+    holo = ["목차\n감수의글\n1부\n흘라크라시란\n무엇인가\n1.스스로진화하는 조직\n\"굶주림보다 소화불량\"",
+            "HOLACRACY\n2부\n흘라크라시는어떻게\n조직을\n변화시키는가\n4.스스로 진화하는 힘",
+            "목차\n3부\n흘라크라시\n실천\n가이드\n8.자주 제기되는 질문들"]
+    assert text_cleaner.unnumbered_toc_titles(holo + [_BODY, "4부\n본문 쪽 뒤\n잡음"] + [_BODY] * 20) == {
+        "부1": "1부 흘라크라시란 무엇인가", "부2": "2부 흘라크라시는어떻게 조직을 변화시키는가",
+        "부3": "3부 흘라크라시 실천 가이드"}
+    # 절 설명 줄이 길어 평균이 25자를 넘는 다음 차례 쪽도 번호표만 선 줄이 있으면 잇는다(아메바경영 p11~12)
+    desc = "회사이익을훼손시키는이해관계대립리더는공정한심판이되어야"
+    ameba = ["차례\n1장\n모든 직원이 회사의 주역이다\n1.아메바 경영의 탄생\n" + desc + "\n2장\n경영에는철학이있어야 한다",
+             "3장\n아메바조직만들기\n1.소집단으로쪼개고\n" + desc + "\n" + desc + "\n2.시장에 유연하게"]
+    assert list(text_cleaner.unnumbered_toc_titles(ameba + [_BODY] * 20).values()) == [
+        "1장 모든 직원이 회사의 주역이다", "2장 경영에는철학이있어야 한다", "3장 아메바조직만들기"]
+    # 장마다 인용문이 딸린 차례(FocalPoint p18) — 쪽번호('19'·'·41'·OCR 'I9')는 떼고, 쪽번호 줄에서 제목이 끝난다
+    focal = ("차례\n옮긴이의글\n제1장\n습관이운명을결정한다19\n모든 위대한 사람과 성공한 사람은 그들의 능력을\n"
+             "제2장핵심을찾아집중하라·41\n성공의 첫번째 요건은 육체적 에너지를 낭비하지 않는\n"
+             "제3장삶을단순화하라·56\n일을복잡하게 만드는 것은단순한일이지만\n제4장 나로부터 출발하라 I9")
+    focal2 = ("제5장자신을위한계획을수립하라100\n당신의인생에 있어제한된 목표에모든에너지를 집중하는 것보다\n"
+              "더 많은 힘을 부가할수 있는 것은아무것도 없다.-니도큐베인\n제6장항상자신을위해일하라·118")
+    assert text_cleaner.unnumbered_toc_titles([focal, focal2] + [_BODY] * 20) == {
+        "장1": "제1장 습관이운명을결정한다", "장2": "제2장핵심을찾아집중하라", "장3": "제3장삶을단순화하라",
+        "장4": "제4장 나로부터 출발하라", "장5": "제5장자신을위한계획을수립하라", "장6": "제6장항상자신을위해일하라"}
+    # 차례 제목이 없는 쪽·장이 3개 미만이면 읽지 않는다(본문의 우연한 '1장')
+    assert text_cleaner.unnumbered_toc_titles(["1장 처음\n2장 다음\n3장 끝"] + [_BODY] * 20) == {}
+    assert text_cleaner.unnumbered_toc_titles(["차례\n1장 처음\n2장 다음"] + [_BODY] * 20) == {}
+
+
+def test_infer_chapters_uses_unnumbered_toc_title_for_bare_label():
+    """본문은 '1장' / '창의적인' / '갈등 …(본문이 붙음)' — 차례 제목이 있으면 그것을 쓴다(띄어쓰기는 본문 줄로 맞춘다)."""
+    toc = {"장1": "1장창의적인갈등", "장2": "2장사회적자본이 조직을바꾼다", "장3": "3장 생각하는 일은 육체노동이다"}
+    text = "\n\n".join(["1장", "창의적인", "갈등 \"사람들은 오디션에는 대비하면서 왜 일터의 갈등에는 대비하지 않는가\"",
+                        "2장", "사회적 자본이 조직을 바꾼다", _P, "3장", _P])
+    out, entries = text_cleaner.infer_chapters(text, toc)
+    assert [e["title"] for e in entries] == ["1장 창의적인 갈등", "2장 사회적 자본이 조직을 바꾼다",
+                                             "3장 생각하는 일은 육체노동이다"]
+    lines = [l for l in out.split("\n") if l]
+    assert lines[:2] == ["# 1장 창의적인 갈등", "창의적인"]        # 본문 글자는 지우지 않는다(차례 글자만 씀)
+    assert "사회적 자본이 조직을 바꾼다" not in lines              # 차례와 같은 다음 줄은 제목으로 옮겨 감
+
+
 def test_iter_clean_infers_chapters_without_toc(monkeypatch):
     """차례를 못 찾은 책도 정제 결과에 장 제목·맨 앞 목록용 항목이 생기고, 보고는 '추정'이라고 밝힌다."""
     monkeypatch.setattr(config, "get_local_cleanup_engine", lambda: "rules")

@@ -263,6 +263,7 @@ def iter_clean(pages: list[str], drop_front_matter: bool = False, on_chunk=None,
     # 쪽 교정(postprocessor)이 차례 줄·제목 줄을 앞뒤 줄에 이어 붙이기 전에 해야 찾을 수 있다
     toc_entries, toc_idx = (toc["entries"], []) if toc else toc_headings.extract_toc_text(pages)
     toc_stats: dict = toc["stats"] if toc else {}
+    toc_plain = {} if toc_entries else unnumbered_toc_titles(pages)   # 쪽번호 없는 차례 — 장 제목만(infer_chapters 용)
     toc_pages_text: dict[str, str] = {}
     if toc_entries and not toc:
         pages = mark_headings(pages, toc_entries, [], toc_stats)
@@ -379,7 +380,7 @@ def iter_clean(pages: list[str], drop_front_matter: bool = False, on_chunk=None,
     text = unify_paragraph_breaks(text)
     guessed: list[dict] = []
     if not toc_entries:     # 차례를 못 찾은 책 — 본문의 장 번호표 줄로 장을 세운다
-        text, guessed = infer_chapters(text)
+        text, guessed = infer_chapters(text, toc_plain)
         toc_entries.extend(guessed)       # report(_out) 의 toc_entries 와 같은 목록
     if toc_entries:
         # 흩어진 제목부터 — rematch 가 제목 앞부분만 같은 줄을 먼저 잡아 차례 제목을 그 줄로 바꾼다(삶의지혜)
@@ -1570,14 +1571,16 @@ _CHAPTER_MIN = 3
 _BOOK_PART_RE = re.compile(r'^book\s*\d', re.I)
 
 
-def infer_chapters(text: str) -> tuple[str, list[dict]]:
+def infer_chapters(text: str, toc: dict[str, str] | None = None) -> tuple[str, list[dict]]:
     """차례가 없는 책 — 본문의 장 번호표 줄('CHAPTER 1'·'제1장 집중의 힘'·'1부')을 '#' 제목으로, 차례 항목도 만든다.
     (Alignment·FocalPoint·1Q84·IDEAHACKS49 실측 — 차례를 못 찾아 수십만 자가 한 덩어리였다)
     오탐 방지: 40자 이하 줄만, 번호가 1·2·3… 차례대로 이어질 때만(같은 번호 반복·앞선 차례 잔재는 건너뜀 —
     OCR 이 한 장을 못 읽은 것만큼 하나 건너뛰기는 허용, IDEAHACKS49 2장), 부 뒤에선 장 번호가 1부터 다시 시작해도 된다.
     쪽번호로 끝나는 차례 잔재('제3장 삶을 단순화하라·56')·문장('제1장을 시작하며' — toc_headings 장 꼴이 거른다) 제외,
     장·부가 모두 3개 미만이면 하지 않는다. 'BOOK 1 APRIL-JUNE' 은 부(1Q84).
-    다음 줄을 제목으로 합치지 않는다 — 인용문일 때가 있다(FocalPoint). 글자는 그대로."""
+    번호표만 있는 줄('1장')은 다음 짧은 제목 줄을 붙인다(_title_after_label) — 인용문·문장은 붙이지 않는다(FocalPoint).
+    toc: 쪽번호 없는 차례에서 읽은 장 제목(unnumbered_toc_titles) — 있으면 번호표 줄의 제목은 차례 글자로.
+    글자는 그대로."""
     lines = text.split("\n")
     picks: list[tuple[int, int]] = []          # (줄 번호, 단계 꼴 0=부 1=장)
     expect = {0: 1, 1: 1}
@@ -1603,11 +1606,157 @@ def infer_chapters(text: str) -> tuple[str, list[dict]]:
         return text, []
     has_part = any(k == 0 for _, k in picks)
     entries = []
+    gone: set[int] = set()
     for i, kind in picks:
-        e = {"level": 1 if kind == 0 or not has_part else 2, "title": lines[i].strip(), "page": None}
+        title = lines[i].strip()
+        if _BARE_LABEL_RE.match(title):
+            add, used = _title_after_label(lines, i, {p for p, _ in picks})
+            want = _toc_rest((toc or {}).get(_label_key(title) or "", ""))
+            if want and _alnum(add) != _alnum(want):
+                # 다음 줄이 차례 제목 앞부분이면('창의적인' / 차례 '창의적인갈등') 띄어쓰기는 그 줄을 따른다
+                head = add if add and _alnum(want).startswith(_alnum(add)) else ""
+                tail = _skip_alnum(want, len(_alnum(head))).strip()
+                if " " not in tail:
+                    tail = spacing.fix_spacing(tail)[0]
+                title = " ".join(x for x in (title, head, tail) if x)
+                used = []                     # 본문 줄은 그대로 둔다 — 차례 글자로만 제목을 세운다
+            elif add:
+                title = f"{title} {add}"
+                # 옮긴 줄 뒤 빈 줄도 — 빈 줄이 겹쳐 남지 않게
+                gone.update(k for u in used for k in (u, u + 1) if k == u or (k < len(lines) and not lines[k].strip()))
+        e = {"level": 1 if kind == 0 or not has_part else 2, "title": title, "page": None}
         lines[i] = toc_headings._heading(e)
         entries.append(e)
-    return "\n".join(lines), entries
+    return "\n".join(l for k, l in enumerate(lines) if k not in gone), entries
+
+
+# 번호표만 있는 줄 — '1장'·'제 2 부'·'PART1'·'Chapter 01'
+_BARE_LABEL_RE = re.compile(r'^(?:제\s*)?\d+\s*[장부]$|^(?:part|chapter|book)\s*\d+$', re.I)
+_PAGE_MARK_LINE_RE = re.compile(r'^\[p\.\d+\]$')
+_TITLE_GOES_ON = tuple("게고며와과의을를에가는은로서")      # 둘째 줄로 이어지는 제목 끝('…행복하게' / '하는 거라고?')
+
+
+def _title_after_label(lines: list[str], i: int, labels: set[int]) -> tuple[str, list[int]]:
+    """번호표 줄 i 뒤의 장 제목 — 빈 줄·쪽 표지는 건너뛰고 짧은 제목 줄 하나(이어지는 꼴이면 둘). (제목, 쓴 줄 번호)
+    인용문(FocalPoint)·마침표 문장·쉼표 조각·다른 번호표는 제목이 아니다 — 그때는 번호표만 둔다."""
+    def title_like(k: int) -> bool:
+        s = lines[k].strip()
+        return (k not in labels and len(s) <= _SPLIT_LINE_MAX and len(re.findall(r'[가-힣A-Za-z]', s)) >= 2
+                and not _MD_HEADING_RE.match(s) and not s.startswith("|")
+                and not re.match(r'[“"‘\'「『〈《(]', s) and not re.search(r'[.。,;:]$', s)
+                and not (re.search(r'\d', s) and toc_headings._level_kind(s) in (0, 1)))
+
+    def next_line(k: int) -> int | None:
+        k += 1
+        while k < len(lines) and (not lines[k].strip() or _PAGE_MARK_LINE_RE.match(lines[k].strip())):
+            k += 1
+        return k if k < len(lines) else None
+
+    a = next_line(i)
+    if a is None or not title_like(a):
+        return "", []
+    first = lines[a].strip()
+    used = [a]
+    b = next_line(a)
+    if b is not None and title_like(b) and (first.endswith(_TITLE_GOES_ON) or len(re.findall(r'[가-힣A-Za-z]', first)) <= 4) \
+            and len(first) + len(lines[b].strip()) <= _CHAPTER_LINE_MAX:
+        used.append(b)
+    return " ".join(lines[k].strip() for k in used), used
+
+
+_TOC_MORE_PAGES = 4      # 차례 쪽 뒤로 이어 읽는 쪽 수
+# 차례 줄 끝 쪽번호 — 글자 뒤 '19'·'·41'·OCR 이 1을 I 로 읽은 'I9'(숫자가 하나는 있어야 — 'Hell' 의 l 은 아님)
+_TOC_PAGE_NO_RE = re.compile(r'(?<=[가-힣A-Za-z!?)」』”’])\s*[·.…‥]*\s*(?=[0-9Il]*\d)[0-9Il]{1,3}\s*$')
+_TOC_LINE_AVG = 25       # 차례 쪽 줄 평균 길이 상한
+_TOC_LABEL_RE = re.compile(r'^(?:제\s*)?(\d{1,2})\s*([장부])|^(part|chapter)\s*(\d{1,2})', re.I)
+
+
+def _label_key(s: str) -> str | None:
+    """번호표 → 비교 열쇠('제1장'·'1장'·'Chapter 01' → '장1', '1부'·'PART 1' → '부1')."""
+    m = _TOC_LABEL_RE.match(s.strip())
+    if not m:
+        return None
+    if m.group(1):
+        return f"{m.group(2)}{int(m.group(1))}"
+    return f"{'부' if m.group(3).lower() == 'part' else '장'}{int(m.group(4))}"
+
+
+def _toc_rest(title: str) -> str:
+    """차례 제목에서 앞 번호표를 뗀 글('1장창의적인갈등' → '창의적인갈등')."""
+    m = _TOC_LABEL_RE.match(title.strip())
+    return title.strip()[m.end():].strip(" .:_-·") if m else ""
+
+
+def _alnum(s: str) -> str:
+    return re.sub(r'[^0-9A-Za-z가-힣]', '', s)
+
+
+def _skip_alnum(s: str, n: int) -> str:
+    """s 에서 글자·숫자 n 개 뒤부터."""
+    for k, ch in enumerate(s):
+        if n <= 0:
+            return s[k:]
+        if re.match(r'[0-9A-Za-z가-힣]', ch):
+            n -= 1
+    return "" if n > 0 or not s else s[len(s):]
+
+
+def unnumbered_toc_titles(pages: list[str]) -> dict[str, str]:
+    """쪽번호 없는 차례 쪽에서 장·부 제목만 — {'장1': '1장 창의적인 갈등', …}. toc_headings 는 쪽번호 줄이 5개 넘어야
+    차례로 보아 이런 차례를 못 읽는다(사소한결정이회사를바꾼다·홀라크라시, 2026-12-13). 장·부가 3개 미만이면 {}.
+    번호표만 선 줄('1부')은 다음 짧은 줄 둘까지 제목으로 — 절 번호('1.')·인용문·다른 번호표에서 멈춘다."""
+    for idx in range(toc_headings.front_window(len(pages))):
+        lines = [l.strip() for l in pages[idx].split("\n") if l.strip()]
+        if not any(toc_headings._TOC_TITLE_RE.match(l.replace(" ", "")) for l in lines[:3]):
+            continue
+        # 이어지는 차례 쪽 — 짧은 줄로만 된 쪽(본문 쪽은 줄이 길다). 홀라크라시 차례는 p12~15 네 쪽
+        for j in range(idx + 1, min(idx + 1 + _TOC_MORE_PAGES, len(pages))):
+            more = [l.strip() for l in pages[j].split("\n") if l.strip()]
+            avg = sum(map(len, more)) / len(more) if more else 99
+            # 절 설명·인용문이 긴 차례(아메바경영 평균 26자·FocalPoint)도 장 번호표로 시작하는 줄이 있으면 —
+            # 본문 쪽 줄은 60자 안팎
+            # 마지막 쪽에 끝 장 한두 개만 넘어와 줄이 적어도 번호표가 있으면 잇는다(Gemini 검토 2026-12-13)
+            labeled = any(_TOC_LABEL_RE.match(l) for l in more)
+            if (len(more) < 3 and not labeled) or (avg > _TOC_LINE_AVG
+                                                   and not (avg <= _CHAPTER_LINE_MAX and labeled)):
+                break
+            lines += more
+        found: dict[str, str] = {}
+        part, part_of = "", {}                       # 장 번호표 → 그 장이 나온 부
+        restart = False
+        for i, l in enumerate(lines):
+            m = _TOC_LABEL_RE.match(l)
+            key = _label_key(l) if m else None
+            if key and key.startswith("부"):
+                part = key
+            if key in found and key.startswith("장"):
+                if part_of.get(key) == part:          # 부가 그대로인데 같은 장 — 본문 첫 쪽까지 읽었다(FocalPoint)
+                    break
+                restart = True                       # 부마다 장 번호가 다시 1부터
+            if not key or key in found:
+                continue
+            part_of[key] = part
+            clean = _TOC_PAGE_NO_RE.sub("", l).strip()
+            if clean[m.end():].strip(" .:_-·"):       # '1장.' '1장 · 15' 는 번호표만 — 제목은 다음 줄
+                found[key] = clean
+                continue
+            l = clean
+            got: list[str] = []
+            for nxt in lines[i + 1:i + 4]:          # 세 줄까지('3부' / '흘라크라시' / '실천' / '가이드')
+                if (_TOC_LABEL_RE.match(nxt) or re.match(r'\d+\s*[.)]', nxt) or re.match(r'[“"‘\'「『]', nxt)
+                        or len(nxt) > _SPLIT_LINE_MAX or sum(map(len, got)) + len(nxt) > _CHAPTER_LINE_MAX):
+                    break
+                cut = _TOC_PAGE_NO_RE.sub("", nxt)
+                got.append(cut)
+                if cut != nxt:                       # 쪽번호 줄에서 제목이 끝난다 — 다음 줄은 인용문(FocalPoint)
+                    break
+            if got:
+                found[key] = f"{l} {' '.join(got)}"
+        if restart:   # '장1' 이 어느 부의 1장인지 모른다 — 2부 1장에 1부 1장 제목이 붙지 않게 장 제목은 버린다
+            found = {k: v for k, v in found.items() if not k.startswith("장")}
+        if len(found) >= _CHAPTER_MIN:
+            return found
+    return {}
 
 
 def keep_headings(fn, text: str) -> str:
