@@ -736,6 +736,24 @@ def _remake_run(names):
 _ENRICH_BTN = "전송하고 보강 실행 ▶"
 
 
+def _agy_default_dir() -> str:
+    """Antigravity 보강 폴더 칸 — 마지막 실행 폴더, 없으면 02_결과."""
+    from tools import agy_enrich
+    s = agy_enrich._state()
+    return (s or {}).get("paths", [str(agy_enrich.RESULTS)])[0]
+
+
+def _agy_status() -> str:
+    from tools import agy_enrich
+    return agy_enrich.status_text()
+
+
+def _agy_run(folder: str) -> str:
+    from tools import agy_enrich
+    msg = agy_enrich.launch([(folder or "").strip().strip('"')])
+    return f"<div>{html.escape(msg)}</div>" + agy_enrich.status_text()
+
+
 def _enrich_choices() -> list[str]:
     return [r["path"].name for r in remake_md.list_targets(RESULTS_DIR)
             if not r["skip"] and r["path"].suffix.lower() == ".md"]
@@ -2643,6 +2661,17 @@ def build_ui() -> gr.Blocks:
                                 enrich_counted = gr.State([])
                                 enrich_list = gr.CheckboxGroup(show_label=False, choices=[], value=[],
                                                                elem_classes=["batch-list", "queue-list"])
+                                gr.HTML(_step_head(5, "표·도식 보강 — Antigravity(구독)",
+                                        "Gemini API 대신 켜 둔 Antigravity 앱으로 보강합니다(요금 없음, 구독 한도 안에서 flash 모델). "
+                                        "폴더의 책마다 표·도식 쪽을 최대 30쪽씩 묶어 보내고, 합격한 쪽만 끼웁니다. "
+                                        "따로 도는 프로그램으로 실행하므로 이 화면을 닫아도 계속되고, 멈추면 다시 눌러 이어서 합니다. "
+                                        "원본은 _백업 폴더에 보관합니다."))
+                                agy_dir = gr.Textbox(show_label=False, value=_agy_default_dir,
+                                                     placeholder="보강할 결과 폴더(md 가 있는 곳)")
+                                with gr.Row():
+                                    agy_run_btn = gr.Button("Antigravity 로 보강 실행 ▶", variant="primary", scale=2)
+                                    agy_refresh_btn = gr.Button("진행 새로고침", size="sm")
+                                agy_note = gr.HTML(_agy_status)
 
                     with gr.Tab("교정"):
                         with gr.Row(equal_height=False):
@@ -3067,6 +3096,9 @@ def build_ui() -> gr.Blocks:
         enrich_all_btn.click(fn=lambda: gr.update(value=_enrich_choices()), outputs=[enrich_list])
         enrich_none_btn.click(fn=lambda: gr.update(value=[]), outputs=[enrich_list])
         enrich_run_btn.click(fn=_enrich_run, inputs=[enrich_list, enrich_counted], **enrich_io)
+        agy_run_btn.click(fn=_agy_run, inputs=[agy_dir], outputs=[agy_note])
+        agy_refresh_btn.click(fn=_agy_status, outputs=[agy_note])
+        batch_tab.select(fn=_agy_status, outputs=[agy_note])
         enrich_stop_btn.click(fn=lambda: (figure_enrich.stop.set(),
                                           "<div class='note info'>지금 보내는 쪽까지만 받고 멈춥니다…</div>")[1],
                               outputs=[enrich_note])

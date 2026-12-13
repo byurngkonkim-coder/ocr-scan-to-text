@@ -1665,8 +1665,8 @@ def _title_after_label(lines: list[str], i: int, labels: set[int]) -> tuple[str,
 
 
 _TOC_MORE_PAGES = 4      # 차례 쪽 뒤로 이어 읽는 쪽 수
-# 차례 줄 끝 쪽번호 — 글자 뒤 '19'·'·41'·OCR 이 1을 I 로 읽은 'I9'(숫자가 하나는 있어야 — 'Hell' 의 l 은 아님)
-_TOC_PAGE_NO_RE = re.compile(r'(?<=[가-힣A-Za-z!?)」』”’])\s*[·.…‥]*\s*(?=[0-9Il]*\d)[0-9Il]{1,3}\s*$')
+# 차례 줄 끝 쪽번호 — 글자 뒤 '19'·'·41'·'>>> 7'·OCR 이 1을 I 로 읽은 'I9'(숫자가 하나는 있어야 — 'Hell' 의 l 은 아님)
+_TOC_PAGE_NO_RE = re.compile(r'(?<=[가-힣A-Za-z!?)」』”’])\s*[·.…‥>»/]*\s*(?=[0-9Il]*\d)[0-9Il]{1,3}\s*$')
 _TOC_LINE_AVG = 25       # 차례 쪽 줄 평균 길이 상한
 _TOC_LABEL_RE = re.compile(r'^(?:제\s*)?(\d{1,2})\s*([장부])|^(part|chapter)\s*(\d{1,2})', re.I)
 
@@ -1736,14 +1736,24 @@ def unnumbered_toc_titles(pages: list[str]) -> dict[str, str]:
             if not key or key in found:
                 continue
             part_of[key] = part
-            clean = _TOC_PAGE_NO_RE.sub("", l).strip()
-            if clean[m.end():].strip(" .:_-·"):       # '1장.' '1장 · 15' 는 번호표만 — 제목은 다음 줄
-                found[key] = clean
+            rest = l[m.end():]
+            # '1장.' '1장 · 15' 는 번호표만 — 제목은 다음 줄. 쪽번호는 번호표 뒤에서만 지운다
+            # ('Chapter 1' 의 1 은 장 번호 — 줄 전체에 쪽번호 규칙을 대면 지워졌다, 2026-12-13 회귀)
+            if not re.fullmatch(r'[\s.:_\-·…‥]*(?:[0-9Il]{1,3})?\s*', rest):
+                found[key] = _TOC_PAGE_NO_RE.sub("", l)
                 continue
-            l = clean
+            l = (l[:m.end()] + re.sub(r'[\s·…‥]*[0-9Il]{1,3}\s*$', '', rest)).strip()
             got: list[str] = []
-            for nxt in lines[i + 1:i + 4]:          # 세 줄까지('3부' / '흘라크라시' / '실천' / '가이드')
-                if (_TOC_LABEL_RE.match(nxt) or re.match(r'\d+\s*[.)]', nxt) or re.match(r'[“"‘\'「『]', nxt)
+            no = m.group(1) or m.group(4)
+            for nxt in lines[i + 1:i + 5]:          # 세 줄까지('3부' / '흘라크라시' / '실천' / '가이드')
+                if not got and nxt.strip() == no:
+                    continue                         # 'PART 4' / '4' / 제목 — 번호를 한 줄 더 찍었다(영업은배반하지않는다)
+                if re.fullmatch(r'[>»·.…‥\s]*[0-9Il]{1,3}\s*', nxt):
+                    break                            # 쪽 표시만 선 줄('>>> 7' '77') — 제목은 앞에서 끝났다
+                nxt = re.sub(r'^[0-9]{1,3}\s*/\s*', '', nxt)   # '65/혁신경영' — 앞 쪽번호(경영바이블)
+                nxt = re.sub(rf'^{no}\s+(?=\D)', '', nxt)       # 'PART 4' / '4 고객의…' — 번호를 한 번 더 찍은 줄
+                # 숫자로 시작하는 줄 — 절 번호('1.' '8영업 업무에…')
+                if (_TOC_LABEL_RE.match(nxt) or re.match(r'[0-9]', nxt) or re.match(r'[“"‘\'「『]', nxt)
                         or len(nxt) > _SPLIT_LINE_MAX or sum(map(len, got)) + len(nxt) > _CHAPTER_LINE_MAX):
                     break
                 cut = _TOC_PAGE_NO_RE.sub("", nxt)

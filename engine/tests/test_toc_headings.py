@@ -323,6 +323,35 @@ def test_unnumbered_toc_reads_title_after_label_with_only_punctuation():
         "장1": "1장. 창의적인 갈등", "장2": "2장. 성장의 조건", "장3": "3장. 결정의 기술"}
 
 
+def test_unnumbered_toc_keeps_number_of_label_only_line():
+    """'Chapter 1' 의 1 은 장 번호다 — 쪽번호로 보고 지우면 'Chapter 원만한…' 이 된다(끌리는사람은품격이다르다·
+    시장중심의경영 회귀 2026-12-13). 번호표 뒤의 쪽번호만 지운다('1장 · 15')."""
+    toc = "차례\nChapter 1\n원만한 인간관계\nChapter 2\n표정을 읽어라\nChapter 3\n본질을 파악하라"
+    got = text_cleaner.unnumbered_toc_titles([toc] + [_BODY] * 20)
+    assert got["장1"] == "Chapter 1 원만한 인간관계" and got["장3"] == "Chapter 3 본질을 파악하라"
+    toc2 = "차례\n1장 · 15\n창의적인 갈등\n2장 · 31\n성장의 조건\n3장 · 47\n결정의 기술"
+    assert text_cleaner.unnumbered_toc_titles([toc2] + [_BODY] * 20)["장2"] == "2장 성장의 조건"
+
+
+def test_unnumbered_toc_title_stops_at_page_marks_and_numbered_sections():
+    """F: 시험 실행 실측(2026-12-13): '>>> 7' 쪽 표시(끌리는사람은품격이다르다), 따로 선 쪽번호 줄 '77'
+    (시장중심의경영), 번호가 붙은 절 '8영업 업무에…'(마음을흔드는영업의법칙)는 제목이 아니다."""
+    toc = ("차례\nChapter 1\n원만한 인간관계는 성공의 지름길이다\n>>> 7\n인간의 본질을 파악해야 한다\n"
+           "Chapter 2\n지식 프로세스\n77\nChapter 3\n모든 것은 마음에 달렸다\n8영업 업무에 임하는 자세")
+    got = text_cleaner.unnumbered_toc_titles([toc] + [_BODY] * 20)
+    assert got == {"장1": "Chapter 1 원만한 인간관계는 성공의 지름길이다", "장2": "Chapter 2 지식 프로세스",
+                   "장3": "Chapter 3 모든 것은 마음에 달렸다"}
+    # 쪽번호가 앞에 붙은 제목 줄 '65/혁신경영'(경영바이블) — 번호만 떼고 제목으로
+    bible = "Contents\n3장\n65/혁신경영\n변화의리더|혁신 실험\n4장\n93 /경영의책임\n5장 지식사회/121"
+    got = text_cleaner.unnumbered_toc_titles([bible] + [_BODY] * 20)
+    assert got["장3"].startswith("3장 혁신경영") and got["장4"].startswith("4장 경영의책임")
+    assert got["장5"] == "5장 지식사회"                        # 끝 '/121' 은 쪽번호
+    # 번호표 다음 줄이 같은 번호를 한 번 더 찍음 'PART 4' / '4 고객의 꿈속까지'(영업은배반하지않는다)
+    part = "차례\nPART 1\n이기려는 자가 이긴다\nPART 2\n승부는 길목에\nPART 4\n4 고객의 꿈속까지\nPART 5\n5\n한술 더 떠라"
+    got = text_cleaner.unnumbered_toc_titles([part] + [_BODY] * 20)
+    assert got["부4"] == "PART 4 고객의 꿈속까지" and got["부5"] == "PART 5 한술 더 떠라"
+
+
 def test_unnumbered_toc_keeps_short_last_page_with_label():
     """여러 쪽 차례의 마지막 쪽이 두 줄뿐이어도 장 번호표가 있으면 잇는다(Gemini 검토 2026-12-13)."""
     pages = ["차례\n1장 첫째\n2장 둘째\n3장 셋째\n4장 넷째", "5장\n다섯째"]

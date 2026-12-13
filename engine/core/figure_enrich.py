@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import glob
 import json
 import os
 import re
@@ -26,6 +27,7 @@ from core import config, gemini_vision, page_store, storage_manager
 
 BACKUP_ROOT = Path(__file__).resolve().parent.parent.parent / "_백업"
 INPUT_DIR = Path(__file__).resolve().parent.parent.parent / "01_입력"
+CACHE_DIR: Path | None = None    # 보관 폴더를 따로 정할 때(02_결과 밖의 책) — cache_path 참고
 _MARK_RE = re.compile(r'^\[p\.(\d+)\]\n', re.M)
 _STAMP_RE = re.compile(r'^\d{8}_\d{6}_')
 _KEEP_RE = re.compile(r'[0-9A-Za-z가-힣]')
@@ -69,22 +71,43 @@ PROMPT = """이 그림은 스캔한 책의 한 쪽입니다. 이 쪽을 Markdown
 
 # ── 대상·경로 ────────────────────────────────────────────────────────────────
 
+# 감지가 놓친 표 쪽 — 표·그림 제목 줄('●배당금 지급 성향' '<표 1>…' '<그림1>…')
+_CAPTION_RE = re.compile(r'^\s*(?:[●•■◆▶]\s*\S[^.!?。]{2,34}|[<〈\[]\s*(?:그림|표|도표)\s*\d+\s*[>〉\]].*)$')
+_NUM_LINES_MIN = 8      # 짧은 숫자 줄이 이만큼 몰린 쪽(표 칸이 줄마다 갈라져 읽힌 쪽)
+
+
+def _looks_like_figure(text: str) -> bool:
+    lines = [l for l in (text or "").split("\n") if l.strip()]
+    if any(_CAPTION_RE.match(l) for l in lines):
+        return True
+    return sum(1 for l in lines if len(l) < 30 and len(re.findall(r'\d', l)) >= 3) >= _NUM_LINES_MIN
+
+
 def targets(pages) -> list[int]:
-    """표·그림 감지 기록이 있는 쪽 번호. 감지를 건너뛴 쪽(Vision 우선·빠른 모드)은 기록이 없어 빠진다."""
-    return [p.page_num for p in pages if p.figures and not p.is_blank]
+    """표·그림 감지 기록이 있는 쪽 + 감지가 놓쳤지만 글로 보아 표·그림이 있는 쪽(제목 줄·숫자 줄 몰림).
+    숫자로경영하라 1·2·3(2026-12-13): 표 쪽 28곳 중 24곳을 감지가 놓쳤다."""
+    return [p.page_num for p in pages if not p.is_blank
+            and (p.figures or _looks_like_figure(p.corrected_text or p.raw_text))]
 
 
 def cache_path(md_path: Path | str) -> Path:
+    """기본은 결과 옆 _재처리/_표도식. CACHE_DIR 을 정하면 그곳 — 02_결과 밖의 책(F:\\…\\00_MD재처리)을
+    보강할 때 남의 폴더에 보관 폴더를 만들지 않고, 02_결과 에서 받아 둔 같은 책의 쪽도 다시 쓴다."""
     md_path = Path(md_path)
-    return md_path.parent / "_재처리" / "_표도식" / f"{md_path.stem}.json"
+    return (CACHE_DIR or md_path.parent / "_재처리" / "_표도식") / f"{md_path.stem}.json"
 
 
 def find_pdf(md_path: Path, meta: dict) -> Path | None:
-    """결과 → 원본 PDF. 쪽 원문 파일에 적힌 원본 이름을 입력 폴더(② 탭에서 바꾼 폴더 먼저)에서 찾는다."""
+    """결과 → 원본 PDF. 쪽 원문 파일에 적힌 원본 이름을 입력 폴더(② 탭에서 바꾼 폴더 먼저)에서 찾고,
+    없으면 결과 폴더의 위 폴더와 그 하위 폴더(F:\\책장\\00_MD재처리\\X.md → F:\\책장\\…\\X.pdf)."""
     name = meta.get("source") or _STAMP_RE.sub("", Path(md_path).stem) + ".pdf"
     for folder in (config.get("batch_input_dir"), INPUT_DIR):
         if folder and (Path(folder) / name).is_file():
             return Path(folder) / name
+    up = Path(md_path).parent.parent
+    for p in (up / name, *up.glob(f"*/{glob.escape(name)}")):
+        if p.is_file():
+            return p
     for h in storage_manager.load_history():      # 원본 보관을 켜고 처리한 책
         up = h.get("upload_path")
         if h.get("original_name") == name and up and Path(up).is_file():
@@ -110,12 +133,24 @@ def _load(md_path: Path):
     return pages, meta, ""
 
 
-def _read_cache(md_path: Path) -> dict:
-    p = cache_path(md_path)
+def _read_json(p: Path) -> dict:
     try:
         return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
     except ValueError:
         return {}
+
+
+def _read_cache(md_path: Path) -> dict:
+    """제 보관분 + 같은 책(이름 앞 시각만 다른 결과)이 이미 받은 쪽 — 같은 PDF 같은 쪽이라 다시 보내지 않는다.
+    실패 기록은 빌려 오지 않는다(다시 시도할 수 있게)."""
+    p = cache_path(md_path)
+    book = _STAMP_RE.sub("", p.stem)
+    got = {}
+    for q in p.parent.glob(f"*{glob.escape(book)}.json") if p.parent.is_dir() else ():
+        if q != p and _STAMP_RE.sub("", q.stem) == book:
+            got.update({n: v for n, v in _read_json(q).items() if v.get("md")})
+    got.update(_read_json(p))
+    return got
 
 
 def _write_cache(md_path: Path, cache: dict) -> None:
@@ -394,19 +429,26 @@ def splice(text: str, new_pages: dict[int, str], raw: dict[int, str],
 
 # ── 실행 ─────────────────────────────────────────────────────────────────────
 
-def plan(md_path: Path | str) -> dict:
-    """실행 전 확인용 — {targets: 대상 쪽 수, to_send: Gemini 로 보낼 쪽 수(보관분 제외), pdf: 원본 찾음, skip: 사유}."""
-    md_path = Path(md_path)
-    pages, meta, skip = _load(md_path)
+def pages_to_send(md_path: Path, pages) -> tuple[list[int], list[int]]:
+    """→ (대상 쪽, 보낼 쪽). 보낼 쪽 = 대상 중 쪽 표지가 있고 보관분이 없으며 구간에 뒤 쪽 글이 섞이지 않은 쪽.
+    세는 화면(plan)과 보내는 도구(Gemini·Antigravity)가 같은 목록을 쓴다."""
     want = targets(pages)
-    text = md_path.read_text(encoding="utf-8")
+    text = Path(md_path).read_text(encoding="utf-8")
     marked = {int(n) for n in re.findall(r'^\[p\.(\d+)\]$', text, re.M)}
-    cache = _read_cache(md_path)
+    cache = _read_cache(Path(md_path))
     send = [n for n in want if n in marked and str(n) not in cache]
     # 뒤 쪽 글이 섞여 못 바꾸는 쪽은 실행 때도 보내지 않는다 — 세는 수와 실제 전송 수를 맞춘다
     send = [n for n in send
             if n not in splice(text, {m: "" for m in send}, {p.page_num: p.raw_text for p in pages},
                                {p.page_num: p.figures for p in pages})[1]["skipped"]]
+    return want, send
+
+
+def plan(md_path: Path | str) -> dict:
+    """실행 전 확인용 — {targets: 대상 쪽 수, to_send: Gemini 로 보낼 쪽 수(보관분 제외), pdf: 원본 찾음, skip: 사유}."""
+    md_path = Path(md_path)
+    pages, meta, skip = _load(md_path)
+    want, send = pages_to_send(md_path, pages)
     pdf = find_pdf(md_path, meta) if not skip else None
     if not skip and not want:
         skip = "대상 없음(표·그림 감지 기록이 있는 쪽이 없음)"

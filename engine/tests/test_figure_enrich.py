@@ -71,6 +71,52 @@ def test_targets_are_pages_with_detected_figures():
     assert figure_enrich.targets(_pages(figs=())) == []
 
 
+def _plain(n, text):
+    return PageResult(page_num=n, raw_text=text, corrected_text="", engine=list(OCREngine)[0],
+                      confidence=90.0, figures=[])
+
+
+def test_targets_add_pages_the_detector_missed():
+    """숫자로경영하라 1·2·3(2026-12-13): 표 쪽 28곳 중 24곳을 감지가 놓쳤다. 표·그림 제목 줄('●…' '<표 1>')이나
+    짧은 숫자 줄이 몰린 쪽도 대상이다. 본문 속 낱개 숫자·글머리표 문단은 대상이 아니다."""
+    table = "\n".join(f"{y} 3,{y % 7}01 4.0{y % 9}" for y in range(2005, 2011))
+    pages = [
+        _plain(1, "본문 문장이다. 2005년에 30% 올랐다.\n• 이 문단은 글머리표로 시작하지만 제목이 아니라 꽤 긴 본문 문장이다. 계속 이어진다."),
+        _plain(2, "본문\n●마이크로소프트의 배당금 지급 성향\n회계연도"),
+        _plain(3, "본문\n<표 1>전형적인 키코계약의 예"),
+        _plain(4, "본문\n<그림1>금호아시아나의 대우건설 인수(2006년)"),
+        _plain(5, "본문\n" + table + "\n" + table),
+    ]
+    assert figure_enrich.targets(pages) == [2, 3, 4, 5]
+
+
+def test_book_outside_results_finds_pdf_above_and_keeps_cache_local(tmp_path, monkeypatch):
+    """F:\\…\\00_MD재처리\\X.md 의 원본은 F:\\…\\X.pdf(위 폴더나 그 하위 폴더) — 보관분은 F: 가 아니라
+    이 프로그램의 02_결과/_재처리/_표도식 에 둔다(2026-12-13)."""
+    lib = tmp_path / "F" / "책장"
+    (lib / "00_MD재처리").mkdir(parents=True)
+    (lib / "경영").mkdir()
+    (lib / "경영" / "책_저자.pdf").write_bytes(b"%PDF")
+    md = lib / "00_MD재처리" / "20261020_000000_책_저자.md"
+    monkeypatch.setattr(figure_enrich, "INPUT_DIR", tmp_path / "없음")
+    monkeypatch.setattr(figure_enrich.storage_manager, "load_history", lambda: [])
+    assert figure_enrich.find_pdf(md, {"source": "책_저자.pdf"}) == lib / "경영" / "책_저자.pdf"
+    keep = tmp_path / "02_결과" / "_재처리" / "_표도식"
+    monkeypatch.setattr(figure_enrich, "CACHE_DIR", keep)
+    assert figure_enrich.cache_path(md) == keep / f"{md.stem}.json"
+
+
+def test_same_book_cache_is_reused_without_sending(tmp_path, monkeypatch):
+    """02_결과 에서 이미 받은 쪽은 F: 사본(이름 앞 시각만 다름)에서 다시 보내지 않는다 — 같은 PDF 같은 쪽."""
+    res = tmp_path / "02_결과"
+    monkeypatch.setattr(figure_enrich, "CACHE_DIR", res / "_재처리" / "_표도식")
+    figure_enrich._write_cache(res / "20261212_000000_책_저자.md", {"6": {"md": "표"}, "9": {"fail": "짧음"}})
+    other = tmp_path / "F" / "00_MD재처리" / "20261020_111111_책_저자.md"
+    assert figure_enrich._read_cache(other) == {"6": {"md": "표"}}
+    figure_enrich._write_cache(other, {"7": {"md": "새"}})
+    assert figure_enrich._read_cache(other) == {"6": {"md": "표"}, "7": {"md": "새"}}
+
+
 def test_only_target_page_is_replaced_and_neighbours_stay(tmp_path, monkeypatch):
     md, calls = _env(tmp_path, monkeypatch, [_resp(_G6)])
     row = figure_enrich.enrich(md)
