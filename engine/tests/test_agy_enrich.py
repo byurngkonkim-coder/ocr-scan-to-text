@@ -67,6 +67,23 @@ def test_saved_answer_is_reused_without_asking(tmp_path, monkeypatch):
     assert asked == [] and row["합격"] == 1 and T._TABLE in md.read_text(encoding="utf-8")
 
 
+def test_long_prompt_is_split_in_half(tmp_path, monkeypatch):
+    """질문이 Windows 명령줄 한계를 넘으면 WinError 206 — 묶음을 반으로 나눠 보낸다(2026-12-14 17건)."""
+    monkeypatch.setattr(agy_enrich, "MAX_PROMPT", 20)
+    monkeypatch.setattr(agy_enrich, "_save_images", lambda src, nos, work, name: {n: n for n in nos})
+    monkeypatch.setattr(agy_enrich, "prompt", lambda imgs, nos, hints: "x" * 8 * len(nos))
+    asked = []
+
+    def ask(q, model):
+        asked.append(q.name)
+        nos = [int(n) for n in __import__("json").loads(q.with_name(q.name.replace("_질문.md", ".json")).read_text())]
+        return "".join(f"=== p{n} ===\n본문{n}\n" for n in nos)
+    got = agy_enrich._send(tmp_path, "01", None, [1, 2, 3, 4], {}, ask, "flash")
+    assert sorted(got) == [1, 2, 3, 4] and len(asked) == 2
+    again = agy_enrich._send(tmp_path, "01", None, [1, 2, 3, 4], {}, ask, "flash")
+    assert sorted(again) == [1, 2, 3, 4] and len(asked) == 2        # 나눠 받은 답도 다시 쓴다
+
+
 # ── 대시보드 연계(2026-12-13): 실행 버튼은 따로 도는 프로그램을 띄우고, 진행 표는 그 로그를 읽는다 ──
 
 LOG = """a.md — 보낼 0쪽 · 묶음 0 · 합격 0 · 불합격 0 · 건너뜀 — 쪽 원문 파일 없음 · 0초

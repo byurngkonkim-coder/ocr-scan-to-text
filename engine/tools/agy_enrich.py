@@ -76,7 +76,8 @@ def _agy():
     return mod
 
 
-CONV_PAGES = 60   # 대화창 하나에 이어 보낼 쪽 수 — 넘으면 새 대화(대화가 길수록 매 질문이 앞 그림까지 다시 읽어 한도를 빨리 쓴다)
+MAX_PROMPT = 30000  # 질문 글자 수 상한 — agentapi 는 질문을 명령줄 인자로 받아 32,767자를 넘으면 WinError 206
+CONV_PAGES = 60  # 대화창 하나에 이어 보낼 쪽 수 — 넘으면 새 대화(대화가 길수록 매 질문이 앞 그림까지 다시 읽어 한도를 빨리 쓴다)
 _CONV = {"id": None, "pages": 0}
 _FOLLOW = "앞에서 옮긴 쪽은 다시 쓰지 말고, 이번 메시지의 쪽만 같은 형식으로 옮겨 주세요.\n\n"
 
@@ -134,8 +135,13 @@ def _send(work: Path, name: str, src: Path, nos: list[int], hints: dict, ask, mo
     man, ans = work / f"{name}.json", work / f"{name}.md"
     if not (ans.exists() and man.exists() and json.loads(man.read_text(encoding="utf-8")) == nos):
         imgs = _save_images(src, nos, work, name)
+        text = prompt(imgs, nos, hints)
+        if len(text) > MAX_PROMPT and len(nos) > 1:   # 명령줄 한계 — 반으로 나눠 보낸다
+            h = len(nos) // 2
+            return {**_send(work, f"{name}a", src, nos[:h], hints, ask, model),
+                    **_send(work, f"{name}b", src, nos[h:], hints, ask, model)}
         q = work / f"{name}_질문.md"
-        q.write_text(prompt(imgs, nos, hints), encoding="utf-8")
+        q.write_text(text, encoding="utf-8")
         man.write_text(json.dumps(nos), encoding="utf-8")
         ans.write_text(ask(q, model), encoding="utf-8")
     return split_answer(ans.read_text(encoding="utf-8"), nos)
