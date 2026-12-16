@@ -39,6 +39,9 @@ engine/ocr_server.pid
 engine/config.local.json
 
 # Backup
+# 교정 전 책 본문 사본·스캔 PDF(저작물) — 저장소에 올리지 않는다
+/_백업/
+/1분의사결정_스펜서존슨_OCR_알PDF.pdf
 _백업/move_log_*.tsv
 
 # OS / Editor
