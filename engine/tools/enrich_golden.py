@@ -30,7 +30,7 @@ OUT = ENGINE / "tests" / "output" / "figure_enrich"
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--model", default="auto")
-    ap.add_argument("--size", type=int, default=10)
+    ap.add_argument("--size", type=int, default=agy_enrich.SIZE)
     a = ap.parse_args()
     truth = json.loads((DATA / "truth.json").read_text(encoding="utf-8"))
     OUT.mkdir(parents=True, exist_ok=True)

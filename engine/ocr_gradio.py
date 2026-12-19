@@ -1825,7 +1825,7 @@ def _with_enrich(gen, enrich_on, file_obj):
             while t.is_alive():
                 t.join(2.0)
                 yield (_progress_html(state["i"], state["n"], f"표·도식 보강 중 — {md.name}"),
-                       status + f"\n   표·도식 보강 중: {state['i']}/{state['n'] or '?'}쪽 (10쪽씩 묶어 보냄, 구글 전송)",
+                       status + f"\n   표·도식 보강 중: {state['i']}/{state['n'] or '?'}쪽 (몇 쪽씩 묶어 보냄, 구글 전송)",
                        preview, out, cont, imgs)
         finally:
             if t.is_alive():         # '처리 중단' — 보내던 쪽까지만 받고 멈춘다(받은 쪽은 보관돼 ② 탭에서 이어서)

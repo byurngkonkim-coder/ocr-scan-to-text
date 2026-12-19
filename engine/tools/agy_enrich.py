@@ -14,7 +14,7 @@
 
 쪽 그림 전체(본문 포함)가 Antigravity(구글)로 나간다. Antigravity 앱이 켜져 있어야 한다.
 
-  python tools/agy_enrich.py <폴더|결과.md ...> [--size 10] [--model auto] [--out 폴더] [--books N] [--dry-run]
+  python tools/agy_enrich.py <폴더|결과.md ...> [--size 5] [--model auto] [--out 폴더] [--books N] [--dry-run]
 """
 from __future__ import annotations
 
@@ -30,6 +30,7 @@ import tempfile
 import threading
 import time
 import types
+import urllib.request
 from pathlib import Path
 
 ENGINE = Path(__file__).resolve().parent.parent
@@ -73,6 +74,15 @@ RULES = """
 - 상자·선으로 이어진 그림만 도식으로 적습니다. 본문이나 표 옆에 낱개로 놓인 화살표·기호는 도식이 아닙니다.
 - 사진·장식 그림은 건너뛰되, 그림 안에 적힌 글자는 그 자리에 한 줄씩 적습니다.
 - Markdown 본문만 출력하고 다른 말은 쓰지 않습니다."""
+
+# 질문 맨 끝에 둔다 — 머리의 '명령 실행 금지'만으로는 그림을 몇 장 열다 말고 파일 목록 명령을 불러 멈췄다.
+# 같은 묶음 실측(2026-12-19, 절약 모델): 전 0/3 → 이 글 + 10쪽 1/3 → 이 글 + 5쪽 6/6
+SIZE = 5          # 묶음 하나의 쪽 수
+NO_COMMAND = """
+
+도구는 이미지를 여는 read_file 하나만 씁니다. 위에 적은 이미지 파일은 모두 있습니다 — 파일 목록 보기나 확인은 필요 없습니다. \
+명령 실행(run_command)은 이 환경에서 끝나지 않아 작업이 통째로 멈춥니다. \
+이미지를 적힌 경로 그대로 read_file 로 열어 {n}개를 모두 연 뒤, 곧바로 답을 글로 쓰세요."""
 
 
 # ── 멈춤·중지 ────────────────────────────────────────────────────────────────
@@ -125,7 +135,7 @@ def prompt(images: dict[int, Path], nos: list[int], hints: dict[int, str]) -> st
             f"화살표나 선으로 이어진 곳이 하나라도 있는 쪽은 `=== p{nos[0]} 도식 ===` 꼴로) 그 아래에 그 쪽 내용만 씁니다. 모든 쪽을 빠짐없이, 순서대로 옮깁니다.\n")
     body = "".join(f"\n--- 쪽 ID: p{n} ---\n이미지: {images[n]}\n다른 프로그램이 읽은 글자(순서가 섞였을 수 있음):\n"
                    f"{hints[n]}\n" for n in nos)
-    return head + body + "\n규칙:" + RULES
+    return head + body + "\n규칙:" + RULES + NO_COMMAND.format(n=len(nos))
 
 
 def split_answer(text: str, nos: list[int]) -> dict[int, str]:
@@ -141,6 +151,9 @@ def split_answer(text: str, nos: list[int]) -> dict[int, str]:
 
 
 WAIT_MIN = 60     # 묶음 하나의 답을 기다리는 시간(분) — agy.py ask 는 10분에서 끊는다
+
+HUNG_MIN = 2      # 그림을 열다 이만큼 조용하면 멈춘 대화(보통 몇 초). 명령(run_command)은 기다리지 않고 바로 버린다 — 앱이 실행을
+                  # 시작하지도 않고 붙잡아 139번 모두 1~17분 걸렸다(2026-12-19). 글을 쓰는 동안도 몇 분씩 조용하므로 조용한 것만으로는 버리지 않는다
 
 
 def _agy():
@@ -173,10 +186,25 @@ _CONV: dict[str, dict] = {}     # 모델 → {id, pages} — 이어 보내기는
 _FOLLOW = "앞에서 옮긴 쪽은 다시 쓰지 말고, 이번 메시지의 쪽만 같은 형식으로 옮겨 주세요.\n\n"
 
 
-def ask_agy(prompt_file: Path, model: str) -> str:
+def _archive(agy, conv: str) -> None:
+    """대화를 앱의 '보관'으로 옮긴다 — 목록이 OCR 대화로 뒤덮이지 않고(사용자 요청 2026-12-19), 멈춘 대화는 그 자리에서 풀린다.
+    보관해도 이어 보낼 수 있다. 만들자마자 보관하면 답이 끊기므로 답을 받았거나 버릴 때만 부른다. 실패해도 답은 살린다."""
+    try:
+        hub = json.loads(max((agy.AG / "daemon").glob("hub_*.json"), key=lambda p: p.stat().st_mtime).read_text(encoding="utf-8"))
+        urllib.request.urlopen(urllib.request.Request(
+            f"http://127.0.0.1:{hub['httpPort']}/product.v1.ConversationService/UpdateConversation",
+            json.dumps({"conversationId": conv, "annotations": {"archived": True}}).encode(),
+            {"Content-Type": "application/json", "Connect-Protocol-Version": "1",
+             "x-antigravity-csrf-token": hub["csrfToken"]}), timeout=20).close()
+    except (OSError, ValueError, KeyError) as e:
+        print(f"  대화 보관 실패(답에는 영향 없음): {type(e).__name__}")
+
+
+def ask_agy(prompt_file: Path, model: str, again: bool = True) -> str:
     """Antigravity 에 묻고 답 글을 돌려준다(agy.py 의 통로·완료 판정을 그대로 쓰고 기다리는 시간만 늘린다).
     대화창은 CONV_PAGES 쪽까지 이어 쓴다(사용자 요청 2026-12-13 — 묶음마다 창이 생기던 것).
-    앱이 꺼져 있거나 시간 안에 답이 없으면 RuntimeError — 그 대화는 버리고 다음엔 새 대화로."""
+    앱이 꺼져 있거나 시간 안에 답이 없으면 RuntimeError — 그 대화는 버리고 다음엔 새 대화로.
+    명령을 부르거나 그림을 열다 멈춘 대화는 버리고 새 대화로 한 번 더 보낸다. 끝난 대화·버린 대화는 보관한다."""
     agy = _agy()
     text = prompt_file.read_text(encoding="utf-8")
     pages = text.count("--- 쪽 ID:") or 1
@@ -197,17 +225,29 @@ def ask_agy(prompt_file: Path, model: str) -> str:
     except SystemExit as e:
         _CONV.pop(model, None)
         raise RuntimeError(str(e)) from None
-    deadline = time.time() + WAIT_MIN * 60
+    sent = time.time()
+    deadline = sent + WAIT_MIN * 60
     while time.time() < deadline:
         if _stop_asked():          # 보낸 묶음은 버린다 — 다음에 새 대화로 다시 보낸다
             _CONV.pop(model, None)
+            _archive(agy, conv)
             raise Stopped
         time.sleep(3)
-        reply = agy.reply_if_done(conv, base, base > 0, time.time())
+        s, mtime = agy.steps(conv)
+        tools = [t.get("name") for t in (s[-1].get("tool_calls") or [])] if s else []
+        if "run_command" in tools or (tools and time.time() - max(mtime, sent) > HUNG_MIN * 60):
+            _CONV.pop(model, None)
+            _archive(agy, conv)
+            if again:
+                return ask_agy(prompt_file, model, again=False)
+            raise RuntimeError(f"Antigravity 가 명령을 부르고 멈춤(두 번) [conversation: {conv}]")
+        reply = None if tools else agy.reply_if_done(conv, base, base > 0, time.time())
         if reply:
             mine["pages"] += pages
+            _archive(agy, conv)
             return reply + f"\n\n[conversation: {conv}]"
     _CONV.pop(model, None)
+    _archive(agy, conv)
     raise RuntimeError(f"{WAIT_MIN}분 안에 답이 없음 [conversation: {conv}]")
 
 
@@ -254,7 +294,7 @@ def _harvest(work: Path, send: list[int], hints: dict) -> dict[int, str]:
     return got
 
 
-def run_book(md: Path, size: int = 10, model: str = "auto", ask=None, work_root: Path | None = None,
+def run_book(md: Path, size: int = SIZE, model: str = "auto", ask=None, work_root: Path | None = None,
              backup_dir: Path | None = None, dry_run: bool = False, out_dir: Path | None = None,
              pdf: Path | None = None, progress=None) -> dict:
     """한 권 → {책, 보낼, 묶음, 합격, 불합격{쪽: 사유}, 상태}. ask 오류는 위로 던진다(호출부가 다시 시도한다).
@@ -378,7 +418,7 @@ def set_cache(mds) -> None:
         fe.CACHE_DIR = RESULTS / "_재처리" / "_표도식"
 
 
-def launch(paths: list[str], size: int = 10, model: str = "auto", out: str = "") -> str:
+def launch(paths: list[str], model: str = "auto", out: str = "") -> str:
     if (s := running()):
         return f"이미 실행 중입니다(PID {s['pid']}) — 끝난 뒤 다시 누르세요."
     paths = [p for p in paths if p and Path(p).exists()]
@@ -389,7 +429,7 @@ def launch(paths: list[str], size: int = 10, model: str = "auto", out: str = "")
     log = ROOT / "_백업" / f"표보강_AG_실행로그_{time.strftime('%Y%m%d_%H%M%S')}.log"
     log.parent.mkdir(parents=True, exist_ok=True)
     CONTROL.unlink(missing_ok=True)
-    job = {"log": str(log), "total": _count_books(paths), "paths": paths, "model": model, "size": size, "out": out}
+    job = {"log": str(log), "total": _count_books(paths), "paths": paths, "model": model, "out": out}
     STATE.write_text(json.dumps({"pid": 0, **job}, ensure_ascii=False), encoding="utf-8")
     # DETACHED_PROCESS 를 함께 주면 CREATE_NO_WINDOW 가 무시돼 콘솔이 없는 프로그램이 되고, 그 안에서 부르는
     # language_server.exe·pdftoppm.exe 가 저마다 새 콘솔 창을 띄운다(2026-12-19 신고)
@@ -428,7 +468,7 @@ def resume() -> str:
             return "중지하는 중입니다 — 끝난 뒤 다시 누르세요."
         CONTROL.unlink(missing_ok=True)
         return "이어서 합니다."
-    return launch(s["paths"], s.get("size", 10), s.get("model", "auto"), s.get("out", ""))
+    return launch(s["paths"], s.get("model", "auto"), s.get("out", ""))
 
 
 def progress_of(log: Path, total: int) -> dict:
@@ -484,9 +524,9 @@ def status_text() -> str:
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("paths", nargs="*")
-    ap.add_argument("--job", help="대시보드가 적은 작업 파일(paths·model·size·out)")
+    ap.add_argument("--job", help="대시보드가 적은 작업 파일(paths·model·out)")
     ap.add_argument("--out", default="", help="결과를 쓸 폴더 — 비우면 원래 파일에 바로 넣는다")
-    ap.add_argument("--size", type=int, default=10, help="묶음 하나의 쪽 수")
+    ap.add_argument("--size", type=int, default=SIZE, help="묶음 하나의 쪽 수")
     ap.add_argument("--model", default="auto", help="auto|gemini-3.8-flash-low|flash|pro|모델 ID")
     ap.add_argument("--retries", type=int, default=3, help="책 하나의 시도 횟수")
     ap.add_argument("--rest", type=int, default=5, help="오류 뒤 쉬는 분")
@@ -497,7 +537,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if a.job:
         job = json.loads(Path(a.job).read_text(encoding="utf-8"))
-        a.paths, a.model, a.size, a.out = job["paths"], job["model"], job["size"], job["out"]
+        a.paths, a.model, a.out = job["paths"], job["model"], job["out"]
         globals()["_WORKER"] = True
     globals()["WAIT_MIN"] = a.wait
     globals()["CONV_PAGES"] = a.conv_pages

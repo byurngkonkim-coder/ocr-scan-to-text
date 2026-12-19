@@ -148,6 +148,7 @@ def test_bundles_share_one_conversation_up_to_page_cap(tmp_path, monkeypatch):
             return "답"
 
     monkeypatch.setattr(agy_enrich, "_agy", lambda: Fake())
+    monkeypatch.setattr(agy_enrich, "_archive", lambda agy, conv: None)
     monkeypatch.setattr(agy_enrich.time, "sleep", lambda s: None)
     monkeypatch.setattr(agy_enrich, "CONV_PAGES", 60)
     agy_enrich._CONV.clear()
@@ -156,6 +157,85 @@ def test_bundles_share_one_conversation_up_to_page_cap(tmp_path, monkeypatch):
     for _ in range(3):
         agy_enrich.ask_agy(q, "flash")
     assert calls == ["new-conversation", "send-message", "new-conversation"]
+
+
+def _stalling(tmp_path, monkeypatch, last_steps):
+    """대화마다 마지막 단계를 정해 둔 가짜 앱 — 시계는 sleep 만큼만 간다."""
+    import json as _j
+    clock, calls = [1000.0], []
+
+    class Fake:
+        ADVISOR_NOTE = ""
+
+        def agentapi(self, cmd, *args):
+            calls.append(cmd)
+            return _j.dumps({"response": {"newConversation": {"conversationId": calls.count("new-conversation") - 1}}})
+
+        def steps(self, conv, name="transcript.jsonl"):
+            return [last_steps[conv]], 1000.0
+
+        def reply_if_done(self, conv, base, followup, now):
+            return "답" if now - 1000 >= last_steps[conv].get("답", 1e9) else None
+
+    monkeypatch.setattr(agy_enrich, "_agy", lambda: Fake())
+    monkeypatch.setattr(agy_enrich, "_archive", lambda agy, conv: calls.append(f"보관 {conv}"))
+    monkeypatch.setattr(agy_enrich, "_stop_asked", lambda: False)
+    monkeypatch.setattr(agy_enrich.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+    monkeypatch.setattr(agy_enrich.time, "time", lambda: clock[0])
+    agy_enrich._CONV.clear()
+    q = tmp_path / "q.md"
+    q.write_text("--- 쪽 ID: p1 ---\n", encoding="utf-8")
+    return q, calls, clock
+
+
+_HUNG = {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command"}]}
+
+
+def test_conversation_hung_on_a_command_is_dropped_and_resent(tmp_path, monkeypatch):
+    """명령은 앱 안에서 1~17분씩 묶인다 — 부르는 순간 끊고(보관하면 남은 명령도 풀린다) 새 대화로 다시 보낸다."""
+    q, calls, clock = _stalling(tmp_path, monkeypatch, [_HUNG, {"답": 0}])
+    assert agy_enrich.ask_agy(q, "flash").startswith("답")
+    assert calls == ["new-conversation", "보관 0", "new-conversation", "보관 1"] and clock[0] - 1000 < 10
+
+
+def test_text_before_a_command_is_not_taken_as_the_answer(tmp_path, monkeypatch):
+    """"파일을 확인하겠습니다" 하고 명령을 부르면 그 안내 글이 답으로 잡힐 수 있다."""
+    q, calls, _ = _stalling(tmp_path, monkeypatch, [{**_HUNG, "답": 0}, {"답": 0}])
+    agy_enrich.ask_agy(q, "flash")
+    assert calls.count("new-conversation") == 2
+
+
+def test_silent_image_reading_is_dropped_after_a_while(tmp_path, monkeypatch):
+    q, calls, clock = _stalling(tmp_path, monkeypatch, [{"tool_calls": [{"name": "read_file"}]}, {"답": 0}])
+    agy_enrich.ask_agy(q, "flash")
+    assert calls[:2] == ["new-conversation", "보관 0"] and 110 < clock[0] - 1000 < 140
+
+
+def test_archive_failure_does_not_lose_the_answer(tmp_path):
+    import types
+    (tmp_path / "daemon").mkdir()
+    (tmp_path / "daemon" / "hub_1.json").write_text('{"httpPort": 9, "csrfToken": "x"}', encoding="utf-8")
+    agy_enrich._archive(types.SimpleNamespace(AG=tmp_path), "c")      # 받을 곳 없음 — 예외 없이 지나간다
+
+
+def test_prompt_ends_with_the_no_command_rule(tmp_path):
+    """머리에만 적으면 그림을 몇 장 열다 말고 목록 명령을 부른다 — 맨 끝에 있어야 한다."""
+    text = agy_enrich.prompt({1: tmp_path / "a.png"}, [1], {1: "글"})
+    assert "run_command" in text.split("규칙:")[1][-200:] and "1개를 모두 연 뒤" in text
+
+
+def test_two_hung_conversations_give_up(tmp_path, monkeypatch):
+    q, calls, _ = _stalling(tmp_path, monkeypatch, [_HUNG, _HUNG])
+    with pytest.raises(RuntimeError, match="명령"):
+        agy_enrich.ask_agy(q, "flash")
+    assert calls.count("new-conversation") == 2 and "flash" not in agy_enrich._CONV
+    assert "보관 1" in calls
+
+
+def test_long_silent_writing_is_not_dropped(tmp_path, monkeypatch):
+    """긴 답은 다 쓸 때까지 기록이 안 바뀐다(실측 최대 28분) — 멈춘 것으로 보지 않는다."""
+    q, calls, _ = _stalling(tmp_path, monkeypatch, [{"type": "GENERIC", "답": 1700}])
+    assert agy_enrich.ask_agy(q, "flash").startswith("답") and calls == ["new-conversation", "보관 0"]
 
 
 # ── 2026-12-19: 팝업 창·버려진 답·멈춤과 재개·모델 ──
@@ -279,7 +359,7 @@ def test_resume_after_stop_starts_the_same_job_again(control, monkeypatch):
     got = []
     monkeypatch.setattr(agy_enrich, "launch", lambda *a: got.append(a) or "시작")
     agy_enrich.resume()
-    assert got == [([str(control)], 10, "auto", "")]
+    assert got == [([str(control)], "auto", "")]
 
 
 def test_launch_is_refused_when_the_app_is_closed(control, monkeypatch):
