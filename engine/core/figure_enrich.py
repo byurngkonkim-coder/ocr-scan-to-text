@@ -1,15 +1,15 @@
-"""표·도식 보강 — 표·도식이 있는 쪽만 Gemini 로 다시 받아 결과 MD 의 그 쪽 구간을 바꿔 넣는다
-(intent 2026-12-12-표도식보강).
+"""표·도식 보강 — 표·도식이 있는 쪽만 다시 받은 글로 결과 MD 의 그 쪽 구간을 바꿔 넣는다
+(intent 2026-12-12-표도식보강). 쪽을 보내고 받는 일은 tools/agy_enrich.py(Antigravity)가 한다(2026-12-19 일원화).
 
 현재 엔진은 표 행의 59% 만 칸을 나누고 도식은 글자 순서가 섞이며 화살표 연결이 없다(무역실무 16쪽 실측).
 쪽 그림과 1차가 읽은 글자를 함께 보내면 표는 병합 칸까지, 도식은 글자 도식(→ ↓ ├─)으로 돌아온다.
 
-  대상 쪽  = 쪽 원문 파일에서 표·그림 감지 기록(figures)이 있는 쪽 — PDF 를 다시 훑지 않는다
+  대상 쪽  = 쪽 원문 파일에서 표·그림 감지 기록(figures)이나 그림·표 제목 줄이 있는 쪽 — PDF 를 다시 훑지 않는다
   바꾸는 곳 = 쪽 표지 [p.N] 부터 다음 표지 앞까지. 대상이 아닌 쪽은 글자 그대로 둔다
   보관     = 02_결과/_재처리/_표도식/{결과이름}.json — 재처리·다시 만들기 뒤에는 이 보관분만으로 다시 끼운다(요금 0)
 
 쪽 그림 전체(본문 포함)가 구글로 나간다 — 일괄 처리(로컬 전용)에 넣지 않고 사용자가 따로 실행하는 단계다.
-조용한 실패 방지: 종료 사유·글자 분량·읽은 글자와의 일치를 검사해 불합격이면 그 쪽은 고치지 않는다.
+조용한 실패 방지: 글자 분량·읽은 글자와의 일치를 검사해 불합격이면 그 쪽은 고치지 않는다.
 """
 from __future__ import annotations
 
@@ -18,12 +18,11 @@ import json
 import os
 import re
 import shutil
-import threading
 import time
 from collections import Counter
 from pathlib import Path
 
-from core import config, gemini_vision, page_store, storage_manager
+from core import config, diagram_box, page_store, storage_manager
 
 BACKUP_ROOT = Path(__file__).resolve().parent.parent.parent / "_백업"
 INPUT_DIR = Path(__file__).resolve().parent.parent.parent / "01_입력"
@@ -42,43 +41,25 @@ _LEN_MIN = 0.6        # 응답 글자 수 ÷ 읽은 글자 수 하한
 _LEN_MAX = 2.5        # 상한 — 넘으면 지어낸 글 의심
 _MATCH_MIN = 0.6      # 읽은 글자의 두 글자 묶음 중 응답에 든 몫 하한 — 정답 세트 실측: 같은 쪽 0.79~0.99,
                       # 다른 쪽 응답은 최대 0.39(낱글자로 재면 다른 쪽도 0.82 까지 나와 가르지 못한다)
-stop = threading.Event()   # 화면의 '중단' — 지금 보내는 쪽까지만 받고 멈춘다(보관분은 남아 다음에 이어서)
-
-PROMPT = """이 그림은 스캔한 책의 한 쪽입니다. 이 쪽을 Markdown 으로 옮겨 주세요.
-
-아래는 다른 프로그램이 이 쪽에서 읽은 글자입니다(순서가 섞였거나 띄어쓰기가 빠졌을 수 있음). 글자는 이 목록과 그림을 함께 보고 정확히 적으세요.
---- 읽은 글자 시작 ---
-{hints}
---- 읽은 글자 끝 ---
-
-규칙:
-- 쪽에 있는 글자를 빠짐없이, 그대로 옮깁니다. 요약·설명·내용 추가를 하지 않습니다.
-- 쪽 위아래의 쪽 번호와 머리글·꼬리글(되풀이되는 책 제목·장 제목)은 적지 않습니다.
-- 본문 문단은 문단 그대로 적습니다. 쪽 첫머리·끝에서 잘린 문장은 잘린 그대로 둡니다.
-- 표는 칸 구조를 살립니다. 여러 행·열에 걸친 칸(병합 칸)이 있으면 HTML <table> 로 rowspan·colspan 을 써서 적고, 없으면 Markdown 표로 적습니다.
-- 도식(절차도·관계도)은 그 자리에 아래 두 부분으로 적습니다. 그림 파일 링크는 넣지 않습니다.
-
-[도식]
-(구조를 글자로 그립니다. 흐름은 → 또는 ↓, 갈래는 ├─ └─. 상자 테두리(┌ ┐ │ └ ┘)는 그리지 않고 상자 안 글자만 적습니다. 한 상자 안에 여러 줄로 나뉜 글자는 한 줄로 합칩니다. 선 위에 적힌 글자도 그림 안에 넣습니다.)
-
-[연결]
-(그림에 실제로 그려진 화살표·연결선마다 한 줄씩 `출발 상자 글자 -> 도착 상자 글자`. 화살표 머리가 가리키는 쪽이 도착. 양방향이면 두 줄. 머리가 없는 선은 선 위 글자의 뜻에 맞추고, 알 수 없으면 위→아래, 왼쪽→오른쪽. 선 위에 글자가 있으면 줄 끝에 ` : 글자`.)
-
-- 상자·선으로 이어진 그림만 도식으로 적습니다. 본문이나 표 옆에 낱개로 놓인 화살표·기호는 도식이 아닙니다.
-- 사진·장식 그림은 건너뛰되, 그림 안에 적힌 글자는 그 자리에 한 줄씩 적습니다.
-- Markdown 본문만 출력하고 다른 말은 쓰지 않습니다."""
 
 
 # ── 대상·경로 ────────────────────────────────────────────────────────────────
 
 # 감지가 놓친 표 쪽 — 표·그림 제목 줄('●배당금 지급 성향' '<표 1>…' '<그림1>…')
 _CAPTION_RE = re.compile(r'^\s*(?:[●•■◆▶]\s*\S[^.!?。]{2,34}|[<〈\[]\s*(?:그림|표|도표)\s*\d+\s*[>〉\]].*)$')
+# 장 번호가 붙은 그림 제목('그림 3-15 경영실적…' '[그림 4-1]…' '<도표2-11 …>') — 감지가 도식을 놓친 쪽 746곳 실측(2026-12-19).
+# '그림 19-2에서 …'·'[그림 6-10] 참조'·'… 그래프이다.' 같은 본문 문장은 제목이 아니다
+_FIG_TITLE_RE = re.compile(
+    # ?+ ++ *+ — 되짚지 않게(되짚으면 '19-2에서' 를 '19' 로 끊어 아래 금지 조건을 빠져나간다)
+    r'^\s*[<〈《\[【(]?\s*(?:그림|도표|도식|표)\s*\d++(?:\s*[-–.]\s*\d++)*+(?:\s*[>〉》\]】)])?+'
+    r'(?!(?:에서|에|은|는|이|가|을|를|의|과|와|로)(?:\s|[가-힣]+\s))(?!\s*(?:참조|같은|처럼|및|에서|은 |는 ))'
+    r'\s*[.:]?\s*[^\s.:][^\n]{1,50}$')
 _NUM_LINES_MIN = 8      # 짧은 숫자 줄이 이만큼 몰린 쪽(표 칸이 줄마다 갈라져 읽힌 쪽)
 
 
 def _looks_like_figure(text: str) -> bool:
     lines = [l for l in (text or "").split("\n") if l.strip()]
-    if any(_CAPTION_RE.match(l) for l in lines):
+    if any(_CAPTION_RE.match(l) or (_FIG_TITLE_RE.match(l) and not re.search(r'다[.)]?\s*$', l)) for l in lines):
         return True
     return sum(1 for l in lines if len(l) < 30 and len(re.findall(r'\d', l)) >= 3) >= _NUM_LINES_MIN
 
@@ -119,6 +100,11 @@ def _render(pdf: Path, page_num: int):
     from core import pdf_splitter
     dpi = max(config.get_default_dpi(), _DPI_MIN)
     return next(iter(pdf_splitter.iter_pdf_pages(pdf, dpi=dpi, first_page=page_num, last_page=page_num)))
+
+
+def page_count(pdf: Path) -> int:
+    from core import pdf_splitter
+    return pdf_splitter.count_pages(pdf)
 
 
 def _load(md_path: Path):
@@ -165,7 +151,7 @@ def _replace(dst: Path, text: str) -> None:
     os.replace(tmp, dst)
 
 
-# ── Gemini 호출·응답 검사 ────────────────────────────────────────────────────
+# ── 응답 검사 ────────────────────────────────────────────────────
 
 def _norm(s: str) -> str:
     return "".join(_KEEP_RE.findall(s))
@@ -183,7 +169,7 @@ def _share(want: str, got: str) -> float:
 
 
 def hints_of(page) -> str:
-    """Gemini 에 함께 보내는 '읽은 글자' — 판독 원문과 감지한 표."""
+    """Antigravity 에 함께 보내는 '읽은 글자' — 판독 원문과 감지한 표."""
     return _TOKEN_RE.sub("", "\n".join([page.raw_text, *page.figures])).strip()
 
 
@@ -206,38 +192,6 @@ def _unfence(text: str) -> str:
     text = text.strip()
     m = re.match(r'^```[a-zA-Z]*\n(.*)\n```$', text, re.S)
     return (m.group(1) if m else text).strip()
-
-
-def ask(image, hints: str) -> tuple[str | None, str]:
-    """쪽 그림 + 읽은 글자 → (쪽 MD, '') 또는 (None, 사유). 요금·인증 오류는 그대로 던진다(호출부가 멈춘다).
-    추론은 켠 채로 — 합격선을 잰 조건이 그랬다(intent 5절)."""
-    from google.genai import types
-    client = gemini_vision._get_client()
-    part = types.Part.from_bytes(data=gemini_vision._prepare_jpeg_bytes(image), mime_type="image/jpeg")
-    why = ""
-    for _ in range(2):
-        try:
-            resp = client.models.generate_content(
-                model=config.get_gemini_model(), contents=[part, PROMPT.format(hints=hints)],
-                config=types.GenerateContentConfig(temperature=0.0))
-        except Exception as e:  # noqa: BLE001 — 네트워크·서버 오류는 한 번 더, 요금·인증 오류는 위로
-            gemini_vision._check_block(e)
-            why = f"호출 오류: {type(e).__name__}: {str(e)[:120]}"
-            continue
-        gemini_vision._record_usage(resp)
-        ok, fr = gemini_vision.response_ok(resp)
-        text = _unfence(resp.text or "")
-        if not ok:
-            why = f"비정상 종료 finish_reason={fr}"
-            if fr in gemini_vision._NO_RETRY:
-                break
-            continue
-        why = check(text, hints)
-        if not why:
-            return text, ""
-        why += " | 응답 앞부분: " + " ".join(text.split())[:200]     # 보관 파일에 남겨 왜 떨어졌는지 볼 수 있게
-        break       # 분량·일치 불합격은 다시 보내도 같다 — 요금만 한 번 더
-    return None, why
 
 
 # ── 쪽 구간 바꿔 넣기 ────────────────────────────────────────────────────────
@@ -277,10 +231,10 @@ def _straddle(seg: str, after: str, raw_next: str) -> tuple[int, int] | None:
 
 
 def _finish(new: str, old: str, page_num: int) -> str:
-    """받은 쪽 글을 결과에 맞춘다 — 제목 줄은 옛 결과(차례로 세운 제목)를 따르고 Gemini 가 붙인 다른 제목은
+    """받은 쪽 글을 결과에 맞춘다 — 제목 줄은 옛 결과(차례로 세운 제목)를 따르고 받은 글에 새로 붙은 제목은
     굵은 글씨로 낮춘다(차례 구조를 흔들지 않게). 도식 아래에 원본 쪽 번호를 적는다(원본 그림을 싣지 않으므로)."""
     heads = {_norm(m.group(2)): l for l in old.split("\n") if (m := _HEADING_RE.match(l))}
-    out, in_edges = [], False
+    out, in_edges, in_box = [], False, False
     for line in new.split("\n"):
         bare = re.sub(r'^#{1,6} +|^\*\*(.+)\*\*$', r'\1', line.strip())
         key = _norm(bare)
@@ -294,11 +248,58 @@ def _finish(new: str, old: str, page_num: int) -> str:
         if line.strip() == "[연결]":
             in_edges = True
         out.append(line)
+        if line == "```text":
+            in_box = True
+        elif in_box and line == "```":
+            out.append(f"(도식 원본: PDF {page_num}쪽)")
+            in_box = False
     if in_edges:
         out.append(f"(도식 원본: PDF {page_num}쪽)")
     text = "\n".join(out).strip()
     lost = [l for k, l in heads.items() if k not in _norm(text)]      # 옛 제목이 응답에 아예 없으면 앞에 둔다
     return "\n\n".join([*lost, text]) if lost else text
+
+
+def fence_diagrams(text: str) -> str:
+    """[도식]·[연결] 을 글자 상자 그림(core.diagram_box)으로 바꿔 코드 상자(```text)에 넣는다 — 그냥 두면 MD 보기 화면이
+    줄바꿈과 들여쓰기를 없애 한 문단으로 뭉개진다(2026-12-19 신고). 연결을 읽지 못한 도식은 받은 글자 도식 그대로 넣는다.
+    이미 코드 상자에 든 도식은 두므로 여러 번 돌려도 같다."""
+    lines, out, i = text.split("\n"), [], 0
+    while i < len(lines):
+        out.append(lines[i])
+        i += 1
+        if lines[i - 1].strip() != "[도식]":
+            continue
+        start = i
+        while start < len(lines) and not lines[start].strip():
+            start += 1
+        if start == len(lines) or lines[start].startswith("```"):
+            continue
+        end = edges = None
+        for j in range(start, len(lines)):
+            t = lines[j].strip()
+            if t == "[도식]" or t.startswith(("[p.", "(도식 원본", "#")):
+                end = j if edges is not None else None
+                break
+            if t == "[연결]":
+                edges = j
+            elif edges is not None and not t and j > edges + 1:
+                end = j
+                break
+        else:
+            end = len(lines) if edges is not None else None
+        if end is None:          # [연결] 이 없는 도식 — 첫 빈 줄까지
+            end = next((j for j in range(start, len(lines))
+                        if not lines[j].strip() or lines[j].startswith(("[p.", "(도식 원본"))), len(lines))
+        body = lines[start:end]
+        if edges is not None and (links := diagram_box.parse(lines[edges + 1:end])):
+            rest = diagram_box.leftover(lines[start:edges], links)
+            body = diagram_box.draw(links) + (["", *rest] if rest else [])
+        while body and not body[-1].strip():
+            body.pop()
+        out += ["```text", *body, "```"]
+        i = end
+    return "\n".join(out)
 
 
 def _table_lines(figures) -> list[str]:
@@ -359,6 +360,11 @@ def splice(text: str, new_pages: dict[int, str], raw: dict[int, str],
         cut = [h for h in have if len(h) >= 20]      # 쪽 경계에서 앞·뒤가 잘려 들어간 줄(받은 줄의 앞머리나 끝)
         if lines and sum(l in have or any(l.startswith(h) or l.endswith(h) for h in cut)
                          for l in lines) >= _APPLIED_MIN * len(lines):
+            done.append(no)
+            continue
+        # 표·도식 없이 긴 문단 하나뿐인 쪽은 뒤 쪽 조각이 같은 줄에 붙고 제목은 쪽 표지 앞에 서서 위 셈에 안 걸린다
+        # — 돌릴 때마다 문단이 또 붙었다(실물: 판매의원리2 36·81쪽, 한 번에 1,443자)
+        if not re.search(r'\||<t|```|\[도식\]', new) and len(p := max(lines, key=len, default="")) >= 100 and p in seg:
             done.append(no)
             continue
         carry = ""       # 앞 구간에서 뗀 이 쪽 글 — 그 안의 제목 줄을 받은 글에 제목으로 살린다
@@ -431,7 +437,7 @@ def splice(text: str, new_pages: dict[int, str], raw: dict[int, str],
 
 def pages_to_send(md_path: Path, pages) -> tuple[list[int], list[int]]:
     """→ (대상 쪽, 보낼 쪽). 보낼 쪽 = 대상 중 쪽 표지가 있고 보관분이 없으며 구간에 뒤 쪽 글이 섞이지 않은 쪽.
-    세는 화면(plan)과 보내는 도구(Gemini·Antigravity)가 같은 목록을 쓴다."""
+    세는 화면(plan)과 보내는 도구(tools/agy_enrich)가 같은 목록을 쓴다."""
     want = targets(pages)
     text = Path(md_path).read_text(encoding="utf-8")
     marked = {int(n) for n in re.findall(r'^\[p\.(\d+)\]$', text, re.M)}
@@ -445,7 +451,7 @@ def pages_to_send(md_path: Path, pages) -> tuple[list[int], list[int]]:
 
 
 def plan(md_path: Path | str) -> dict:
-    """실행 전 확인용 — {targets: 대상 쪽 수, to_send: Gemini 로 보낼 쪽 수(보관분 제외), pdf: 원본 찾음, skip: 사유}."""
+    """실행 전 확인용 — {targets: 대상 쪽 수, to_send: 보낼 쪽 수(보관분 제외), pdf: 원본 찾음, skip: 사유}."""
     md_path = Path(md_path)
     pages, meta, skip = _load(md_path)
     want, send = pages_to_send(md_path, pages)
@@ -464,7 +470,7 @@ def _after_write(md_path: Path, text: str) -> None:
 
 
 def apply_cached(text: str, source_md: Path | str) -> tuple[str, dict]:
-    """보관분을 글에 다시 끼운다(Gemini 를 부르지 않는다) — 재처리·다시 만들기가 새로 만든 글에 쓴다.
+    """보관분을 글에 다시 끼운다(다시 보내지 않는다) — 재처리·다시 만들기가 새로 만든 글에 쓴다.
     source_md: 02_결과 의 결과 파일(보관분·쪽 원문 파일을 찾는 기준)."""
     source_md = Path(source_md)
     cache = {int(n): v["md"] for n, v in _read_cache(source_md).items() if v.get("md")}
@@ -473,77 +479,36 @@ def apply_cached(text: str, source_md: Path | str) -> tuple[str, dict]:
     pages, _, skip = _load(source_md)
     if skip:
         return text, {"done": [], "skipped": {n: skip for n in cache}}
-    return splice(text, cache, {p.page_num: p.raw_text for p in pages}, {p.page_num: p.figures for p in pages})
+    # 끼우기 전에 양쪽을 같은 모양으로 — 옛 모양으로 끼워 둔 쪽도 '이미 끼운 쪽'으로 알아보고 두 번 끼우지 않는다
+    new, rep = splice(fence_diagrams(text), {n: fence_diagrams(t) for n, t in cache.items()},
+                      {p.page_num: p.raw_text for p in pages}, {p.page_num: p.figures for p in pages})
+    return new, rep
 
 
-def resplice(md_path: Path | str, backup_dir: Path | None = None) -> dict:
-    """보관분만으로 결과 파일을 다시 보강한다. 바뀐 것이 있을 때만 사본을 남기고 덮어쓴다."""
+def resplice(md_path: Path | str, backup_dir: Path | None = None, out_dir: Path | None = None) -> dict:
+    """보관분만으로 결과 파일을 다시 보강한다. 바뀐 것이 있을 때만 사본을 남기고 덮어쓴다.
+    out_dir 을 정하면 원래 파일은 그대로 두고 그 폴더에 같은 이름으로 쓴다."""
     md_path = Path(md_path)
+    dst = Path(out_dir) / md_path.name if out_dir else md_path
     text = md_path.read_text(encoding="utf-8")
     new, rep = apply_cached(text, md_path)
     rep["backup"] = None
-    if new != text:
-        backup_dir = backup_dir or BACKUP_ROOT / f"표도식보강_{time.strftime('%Y%m%d_%H%M%S')}"
-        backup_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(md_path, backup_dir / md_path.name)
+    if rep["done"] and dst != md_path:
+        if not dst.exists() or dst.read_text(encoding="utf-8") != new:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if dst.exists():
+                rep["backup"] = _backup(dst, backup_dir)
+            _replace(dst, new)
+            _after_write(dst, new)
+    elif new != text:
+        rep["backup"] = _backup(md_path, backup_dir)
         _replace(md_path, new)
         _after_write(md_path, new)
-        rep["backup"] = backup_dir / md_path.name
     return rep
 
 
-def enrich(md_path: Path | str, backup_dir: Path | None = None, progress=None, only: list[int] | None = None,
-           pdf: Path | None = None) -> dict:
-    """결과 한 권을 보강한다. → {name, targets, sent, done, failed, skipped, status, backup}
-    쪽마다 보관하므로 도중에 멈춰도 다시 실행하면 이어서 한다. progress(끝난 쪽 수, 보낼 쪽 수).
-    pdf: 원본 PDF 를 아는 호출자(① 처리 직후 — 올린 파일)가 넘긴다. 없으면 입력 폴더·이력에서 찾는다."""
-    md_path = Path(md_path)
-    row = {"name": md_path.name, "targets": 0, "sent": 0, "done": [], "failed": {}, "skipped": {}, "status": "",
-           "backup": None}
-    pages, meta, skip = _load(md_path)
-    if skip:
-        row["status"] = f"건너뜀 — {skip}"
-        return row
-    want = [n for n in targets(pages) if only is None or n in only]
-    row["targets"] = len(want)
-    by_no = {p.page_num: p for p in pages}
-    marked = {int(n) for n in re.findall(r'^\[p\.(\d+)\]$', md_path.read_text(encoding="utf-8"), re.M)}
-    cache = _read_cache(md_path)
-    todo = []
-    for n in want:
-        if n not in marked:
-            row["skipped"][n] = "쪽 표지 없음"
-        elif str(n) not in cache:
-            todo.append(n)
-    # 뒤 쪽 글이 섞인 구간은 보내기 전에 걸러 요금을 쓰지 않는다
-    _, dry = splice(md_path.read_text(encoding="utf-8"), {n: "" for n in todo},
-                    {p.page_num: p.raw_text for p in pages}, {p.page_num: p.figures for p in pages})
-    row["skipped"].update(dry["skipped"])
-    todo = [n for n in todo if n not in dry["skipped"]]
-    pdf = (pdf or find_pdf(md_path, meta)) if todo else None
-    if todo and pdf is None:
-        row["status"] = f"건너뜀 — 원본 PDF 를 찾지 못함({meta.get('source') or '이름 모름'})"
-        todo = []
-    for i, n in enumerate(todo, 1):
-        if stop.is_set():
-            row["status"] = "중단 — 사용자가 멈춤(받은 쪽까지는 반영)"
-            break
-        if progress:
-            progress(i - 1, len(todo))
-        try:
-            text, why = ask(_render(pdf, n), hints_of(by_no[n]))
-        except Exception as e:  # noqa: BLE001 — 요금·인증 오류·차단: 남은 쪽을 보내지 않는다
-            row["status"] = f"중단 — {type(e).__name__}: {str(e)[:160]}"
-            break
-        row["sent"] += 1
-        cache[str(n)] = {"md": text} if text else {"fail": why}
-        _write_cache(md_path, cache)
-    for n in want:
-        if "fail" in cache.get(str(n), {}):
-            row["failed"][n] = cache[str(n)]["fail"]
-    rep = resplice(md_path, backup_dir)
-    row["done"] = [n for n in rep["done"] if n in want]
-    row["skipped"].update({n: w for n, w in rep["skipped"].items() if n in want})
-    row["backup"] = rep["backup"]
-    row["status"] = row["status"] or "완료"
-    return row
+def _backup(md_path: Path, backup_dir: Path | None) -> Path:
+    backup_dir = backup_dir or BACKUP_ROOT / f"표도식보강_{time.strftime('%Y%m%d_%H%M%S')}"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(md_path, backup_dir / md_path.name)
+    return backup_dir / md_path.name

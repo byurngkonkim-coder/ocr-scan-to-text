@@ -1,7 +1,10 @@
 """Antigravity 책별·분할 보강(tools/agy_enrich.py, 2026-12-13) — 가짜 Antigravity 로 시험.
 지켜야 할 것: 받은 글은 쪽 번호로 나눠 그 쪽에만 끼운다, 불합격 쪽은 한 쪽씩 한 번 더, 답 파일이 있으면 다시 보내지 않는다."""
+import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -64,7 +67,7 @@ def test_saved_answer_is_reused_without_asking(tmp_path, monkeypatch):
     (work / "01.json").write_text("[6]", encoding="utf-8")
     (work / "01.md").write_text(f"=== p6 ===\n{T._G6}\n", encoding="utf-8")
     row = agy_enrich.run_book(md, size=10, ask=ask, work_root=tmp_path / "작업", backup_dir=tmp_path / "백업")
-    assert asked == [] and row["합격"] == 1 and T._TABLE in md.read_text(encoding="utf-8")
+    assert asked == [] and "1쪽 살림" in row["상태"] and T._TABLE in md.read_text(encoding="utf-8")
 
 
 def test_long_prompt_is_split_in_half(tmp_path, monkeypatch):
@@ -85,6 +88,13 @@ def test_long_prompt_is_split_in_half(tmp_path, monkeypatch):
 
 
 # ── 대시보드 연계(2026-12-13): 실행 버튼은 따로 도는 프로그램을 띄우고, 진행 표는 그 로그를 읽는다 ──
+
+def test_skipped_book_is_not_counted_as_sent(tmp_path):
+    log = tmp_path / "l.log"
+    log.write_text("a.md — 보낼 22쪽 · 묶음 3 · 합격 0 · 불합격 0 · 건너뜀 — 원본 PDF 를 찾지 못함 · 0초\n", encoding="utf-8")
+    p = agy_enrich.progress_of(log, 1)
+    assert (p["끝난 책"], p["보낸 책"], p["보낸 쪽"]) == (1, 0, 0)
+
 
 LOG = """a.md — 보낼 0쪽 · 묶음 0 · 합격 0 · 불합격 0 · 건너뜀 — 쪽 원문 파일 없음 · 0초
 b.md — 보낼 14쪽 · 묶음 1 · 합격 14 · 불합격 0 · 끼움 14쪽 · 153초
@@ -140,9 +150,159 @@ def test_bundles_share_one_conversation_up_to_page_cap(tmp_path, monkeypatch):
     monkeypatch.setattr(agy_enrich, "_agy", lambda: Fake())
     monkeypatch.setattr(agy_enrich.time, "sleep", lambda s: None)
     monkeypatch.setattr(agy_enrich, "CONV_PAGES", 60)
-    agy_enrich._CONV.update(id=None, pages=0)
+    agy_enrich._CONV.clear()
     q = tmp_path / "q.md"
     q.write_text("".join(f"--- 쪽 ID: p{n} ---\n" for n in range(30)), encoding="utf-8")
     for _ in range(3):
         agy_enrich.ask_agy(q, "flash")
     assert calls == ["new-conversation", "send-message", "new-conversation"]
+
+
+# ── 2026-12-19: 팝업 창·버려진 답·멈춤과 재개·모델 ──
+
+def test_page_mark_written_as_id_is_accepted():
+    """모델이 '=== 쪽 ID: p65 ===' 로 쓴 답 765쪽을 통째로 버렸다."""
+    text = "=== 쪽 ID: p6 ===\n여섯째\n## === p7 도식 ===\n일곱째\n=== 구분선 ===\n계속"
+    assert agy_enrich.split_answer(text, [6, 7]) == {6: "여섯째", 7: "일곱째\n=== 구분선 ===\n계속"}
+
+
+def test_answers_kept_under_another_bundle_are_used(tmp_path, monkeypatch):
+    """묶음 크기가 바뀌어 쪽 목록이 달라도, 받아 둔 답에 있는 쪽은 다시 보내지 않는다."""
+    md, asked, ask = _tool_env(tmp_path, monkeypatch, [])
+    work = tmp_path / "작업" / md.stem
+    work.mkdir(parents=True)
+    (work / "03.json").write_text("[5, 6, 7]", encoding="utf-8")
+    (work / "03.md").write_text(f"=== 쪽 ID: p6 ===\n{T._G6}\n", encoding="utf-8")
+    row = agy_enrich.run_book(md, ask=ask, work_root=tmp_path / "작업", backup_dir=tmp_path / "백업")
+    assert asked == [] and "1쪽 살림" in row["상태"] and T._TABLE in md.read_text(encoding="utf-8")
+
+
+def _models(tmp_path, monkeypatch, answers, model="auto"):
+    md, _ = T._env(tmp_path, monkeypatch, [])
+    used = []
+
+    def ask(q, m):
+        used.append(m)
+        return f"=== p6 ===\n{answers.pop(0)}\n"
+    agy_enrich.run_book(md, model=model, ask=ask)
+    return md, used, ask
+
+
+_DIA = T._G6.replace(T._TABLE, T._TABLE + "\n\n[도식]\n수출 → 수입\n\n[연결]\n수출 -> 수입")
+
+
+def test_auto_model_uses_the_better_model_only_for_diagrams(tmp_path, monkeypatch):
+    _, used, _ = _models(tmp_path, monkeypatch, [T._G6])
+    assert used == [agy_enrich.LOW]
+
+
+def test_auto_model_asks_diagram_page_again_and_only_once(tmp_path, monkeypatch):
+    better = _DIA.replace("수출 -> 수입", "수출 -> 수입 : 신고")
+    md, used, ask = _models(tmp_path, monkeypatch, [_DIA, better])
+    assert used == [agy_enrich.LOW, agy_enrich.HIGH] and "│ 신고" in md.read_text(encoding="utf-8")
+    agy_enrich.run_book(md, ask=ask)
+    assert len(used) == 2
+
+
+def test_auto_model_keeps_first_answer_when_second_fails(tmp_path, monkeypatch):
+    md, used, _ = _models(tmp_path, monkeypatch, [_DIA, "짧음"])
+    assert len(used) == 2 and "│ 수출 │" in md.read_text(encoding="utf-8")
+
+
+def test_page_beyond_the_pdf_does_not_fail_the_book(tmp_path, monkeypatch):
+    """원본 PDF 에서 쪽이 빠진 책(실물: 창조적전환 228쪽 / PDF 226쪽) — 그 쪽만 불합격, 나머지는 그대로 한다."""
+    md, asked, ask = _tool_env(tmp_path, monkeypatch, [])
+    monkeypatch.setattr(agy_enrich.fe, "page_count", lambda pdf: 5)
+    row = agy_enrich.run_book(md, ask=ask, work_root=tmp_path / "작업")
+    assert asked == [] and "원본 PDF 에 없는 쪽" in row["불합격"][6]
+
+
+def test_long_follow_up_is_split_before_the_app_truncates_it(tmp_path, monkeypatch):
+    """이어 보내는 질문은 약 49KB 에서 뒤가 잘린다 — 한글은 글자 수가 아니라 바이트로 재야 걸린다."""
+    monkeypatch.setattr(agy_enrich, "_save_images", lambda src, nos, work, name: {n: n for n in nos})
+    sizes = []
+
+    def ask(q, model):
+        sizes.append(len(q.read_bytes()))
+        return "답"
+    agy_enrich._send(tmp_path, "01", None, [1, 2], {1: "가" * 9000, 2: "나" * 9000}, ask, "flash")
+    assert len(sizes) == 2 and max(sizes) < agy_enrich.MAX_BYTES
+
+
+@pytest.fixture
+def control(tmp_path, monkeypatch):
+    monkeypatch.setattr(agy_enrich, "CONTROL", tmp_path / "제어.txt")
+    monkeypatch.setattr(agy_enrich, "STATE", tmp_path / "s.json")
+    monkeypatch.setattr(agy_enrich, "_WORKER", True)
+    monkeypatch.setattr(agy_enrich, "ready", lambda: "")
+    (tmp_path / "x.log").write_text(LOG, encoding="utf-8")
+    import json
+    agy_enrich.STATE.write_text(json.dumps({"pid": 5, "log": str(tmp_path / "x.log"), "total": 9, "paths": [str(tmp_path)],
+                                            "model": "auto", "size": 10, "out": ""}), encoding="utf-8")
+    return tmp_path
+
+
+def test_pause_waits_and_resume_continues(control, monkeypatch, capsys):
+    monkeypatch.setattr(agy_enrich, "_alive", lambda pid: True)
+    agy_enrich.pause()
+    assert agy_enrich.phase() == "pausing"
+    naps = []
+
+    def nap(sec):
+        naps.append(sec)
+        if len(naps) == 3:
+            agy_enrich.resume()
+    monkeypatch.setattr(agy_enrich.time, "sleep", nap)
+    agy_enrich.gate()
+    assert len(naps) == 3 and agy_enrich.phase() == "run"
+    assert capsys.readouterr().out.split("\n")[:2] == ["[일시 멈춤]", "[다시 시작]"]
+
+
+def test_stop_keeps_received_pages_in_the_book(control, monkeypatch):
+    """중지하면 남은 묶음은 보내지 않고, 받은 쪽은 책에 넣은 뒤 끝낸다."""
+    monkeypatch.setattr(agy_enrich, "_alive", lambda pid: True)
+    box = control / "책"
+    box.mkdir()
+    md, _ = T._env(box, monkeypatch, [], figs=(6, 7))
+
+    def ask(q, m):
+        agy_enrich.stop()
+        return f"=== p6 ===\n{T._G6}\n"
+    row = agy_enrich.run_book(md, size=1, ask=ask)
+    assert row["중지"] and row["합격"] == 1 and T._TABLE in md.read_text(encoding="utf-8")
+    assert agy_enrich.phase() == "stopping"
+
+
+def test_resume_after_stop_starts_the_same_job_again(control, monkeypatch):
+    monkeypatch.setattr(agy_enrich, "_alive", lambda pid: False)
+    assert agy_enrich.phase() == "stopped"
+    got = []
+    monkeypatch.setattr(agy_enrich, "launch", lambda *a: got.append(a) or "시작")
+    agy_enrich.resume()
+    assert got == [([str(control)], 10, "auto", "")]
+
+
+def test_launch_is_refused_when_the_app_is_closed(control, monkeypatch):
+    monkeypatch.setattr(agy_enrich, "_alive", lambda pid: False)
+    monkeypatch.setattr(agy_enrich, "ready", lambda: "앱이 꺼져 있습니다")
+    monkeypatch.setattr(agy_enrich.subprocess, "Popen", lambda *a, **k: pytest.fail("띄우면 안 된다"))
+    assert "꺼져" in agy_enrich.launch([str(control)])
+
+
+def test_launched_program_opens_no_console_window(control, monkeypatch, tmp_path):
+    """launch 가 쓰는 실행 조건으로 띄운 프로그램이 콘솔 프로그램을 불러도 보이는 창이 없어야 한다(2026-12-19 신고:
+    DETACHED_PROCESS 를 함께 주어 묻고 답할 때마다 창이 떴다 사라졌다)."""
+    monkeypatch.setattr(agy_enrich, "_alive", lambda pid: False)
+    seen = {}
+
+    class P:
+        pid = 1
+    real = subprocess.Popen
+    monkeypatch.setattr(agy_enrich.subprocess, "Popen", lambda *a, **k: seen.update(k) or P())
+    agy_enrich.launch([str(control)])
+    inner = ("import ctypes; h = ctypes.windll.kernel32.GetConsoleWindow(); "
+             "print(int(bool(h) and bool(ctypes.windll.user32.IsWindowVisible(h))))")
+    outer = f"import subprocess, sys; print(subprocess.run([sys.executable, '-c', {inner!r}], capture_output=True, text=True).stdout)"
+    out = real([sys.executable, "-c", outer], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True,
+               creationflags=seen["creationflags"]).communicate(timeout=60)[0]
+    assert out.strip() == "0"

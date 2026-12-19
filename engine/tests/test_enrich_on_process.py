@@ -6,13 +6,12 @@ import pytest
 import batch_runner as br
 
 ocr_gradio = pytest.importorskip("ocr_gradio")
-figure_enrich = ocr_gradio.figure_enrich
+figure_enrich, agy_enrich = ocr_gradio.figure_enrich, ocr_gradio.agy_enrich
 
-_ROW = {"name": "x", "targets": 3, "sent": 2, "done": [5, 6], "failed": {7: "분량"}, "skipped": {}, "status": "완료",
-        "backup": None}
+_ROW = {"책": "x", "보낼": 3, "묶음": 1, "합격": 2, "불합격": {7: "분량"}, "상태": "끼움 2쪽"}
 
 
-def _env(monkeypatch, tmp_path, out="책.md", key=True):
+def _env(monkeypatch, tmp_path, out="책.md", why=""):
     calls = []
     md = tmp_path / out
     md.write_text("[p.1]\n본문\n", encoding="utf-8")
@@ -27,9 +26,9 @@ def _env(monkeypatch, tmp_path, out="책.md", key=True):
 
     monkeypatch.setattr(ocr_gradio, "process_full", fake_full)
     monkeypatch.setattr(br, "busy", lambda: False)
-    monkeypatch.setattr(figure_enrich, "enrich", fake_enrich)
+    monkeypatch.setattr(agy_enrich, "run_book", fake_enrich)
     monkeypatch.setattr(figure_enrich, "_load", lambda p: ([], {"source": "책.pdf"}, ""))
-    monkeypatch.setattr(figure_enrich.gemini_vision, "is_available", lambda: key)
+    monkeypatch.setattr(agy_enrich, "ready", lambda: why)
     br.direct_running.clear()
     return md, calls
 
@@ -46,7 +45,7 @@ def test_enrich_runs_after_processing_when_checked(monkeypatch, tmp_path):
     assert calls == [(md, up)]                       # 올린 파일을 원본으로 넘긴다(입력 폴더에 없어도 된다)
     final = outs[-1]
     assert final[3] == str(md) and "✅ 완료" in final[1]
-    assert "보강 2쪽" in final[1] and "구글 전송 2쪽" in final[1] and "불합격 1쪽" in final[1]
+    assert "보강 2쪽" in final[1] and "구글 전송 3쪽" in final[1] and "불합격 1쪽" in final[1]
     assert not br.direct_running.is_set()
 
 
@@ -56,11 +55,11 @@ def test_enrich_off_by_default(monkeypatch, tmp_path):
     assert calls == [] and outs[-1][1] == "✅ 완료"
 
 
-def test_txt_result_and_missing_key_are_skipped_with_a_note(monkeypatch, tmp_path):
+def test_txt_result_and_closed_app_are_skipped_with_a_note(monkeypatch, tmp_path):
     md, calls = _env(monkeypatch, tmp_path, out="책.txt")
     assert "md 일 때만" in _run([SimpleNamespace(name="책.pdf")], enrich=True)[-1][1]
-    md, calls2 = _env(monkeypatch, tmp_path, key=False)
-    assert "API 키" in _run([SimpleNamespace(name="책.pdf")], enrich=True)[-1][1]
+    md, calls2 = _env(monkeypatch, tmp_path, why="Antigravity 앱이 꺼져 있습니다")
+    assert "앱이 꺼져" in _run([SimpleNamespace(name="책.pdf")], enrich=True)[-1][1]
     assert calls == [] and calls2 == []
 
 
@@ -77,6 +76,6 @@ def test_queued_files_are_not_enriched(monkeypatch, tmp_path):
 
 def test_enrich_failure_keeps_the_finished_result(monkeypatch, tmp_path):
     md, calls = _env(monkeypatch, tmp_path)
-    monkeypatch.setattr(figure_enrich, "enrich", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("끊김")))
+    monkeypatch.setattr(agy_enrich, "run_book", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("끊김")))
     final = _run([SimpleNamespace(name="책.pdf")], enrich=True)[-1]
     assert final[3] == str(md) and "✅ 완료" in final[1] and "실패 — RuntimeError: 끊김" in final[1]

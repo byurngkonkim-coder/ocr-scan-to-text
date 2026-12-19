@@ -32,6 +32,7 @@ from core import remake_md, page_store, figure_enrich
 from core import config, usage_tracker, blank_detector, storage_manager
 from core import text_cleaner
 from core import pdf_text_layer
+from tools import agy_enrich
 from core import margin_detector
 from core import noise_rules, toc_headings, page_marks, notebooklm
 import batch_runner
@@ -731,144 +732,109 @@ def _remake_run(names):
            f"<div>원본 보관: {html.escape(str(backup))}</div></div>")
 
 
-# ── 표·도식 보강 (intent 2026-12-12) — 표·도식이 있는 쪽만 Gemini 로 다시 받아 그 쪽을 바꿔 넣는다 ──
+# ── 표·도식 보강 (intent 2026-12-12) — 표·도식이 있는 쪽만 Antigravity(구독)로 다시 받아 그 쪽을 바꿔 넣는다.
+# 따로 도는 프로그램(tools/agy_enrich.py)이 하고, 화면은 시작·멈춤을 시키고 진행을 보여 준다(2026-12-19 일원화) ──
 
-_ENRICH_BTN = "전송하고 보강 실행 ▶"
-
-
-def _agy_default_dir() -> str:
-    """Antigravity 보강 폴더 칸 — 마지막 실행 폴더, 없으면 02_결과."""
-    from tools import agy_enrich
-    s = agy_enrich._state()
-    return (s or {}).get("paths", [str(agy_enrich.RESULTS)])[0]
+_ENRICH_COUNT_MAX = 20      # 이만큼 고를 때까지만 보낼 쪽을 미리 센다 — 책마다 쪽 원문 파일을 열어 수백 권이면 몇 분 걸린다
 
 
-def _agy_status() -> str:
-    from tools import agy_enrich
-    return agy_enrich.status_text()
+def _ask_dir(title: str, current: str) -> str:
+    """이 PC에서 도는 로컬 서버라 Windows 폴더 선택 창을 서버 쪽에서 띄운다. 취소하면 지금 값 그대로."""
+    import tkinter as tk
+    from tkinter import filedialog
+    root = tk.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)   # 브라우저 뒤에 숨지 않게
+    chosen = filedialog.askdirectory(parent=root, title=title,
+                                     initialdir=current if current and Path(current).is_dir() else None)
+    root.destroy()
+    return str(Path(chosen)) if chosen else current
 
 
-def _agy_run(folder: str) -> str:
-    from tools import agy_enrich
-    msg = agy_enrich.launch([(folder or "").strip().strip('"')])
-    return f"<div>{html.escape(msg)}</div>" + agy_enrich.status_text()
+def _enrich_dir(folder) -> Path:
+    return Path(str(folder or "").strip().strip('"') or RESULTS_DIR)
 
 
-def _enrich_choices() -> list[str]:
-    return [r["path"].name for r in remake_md.list_targets(RESULTS_DIR)
-            if not r["skip"] and r["path"].suffix.lower() == ".md"]
+def _enrich_choices(folder=None) -> list[str]:
+    """그 폴더의 결과 가운데 보강할 수 있는 책(쪽 원문 파일이 있는 .md)."""
+    return [p.name for p in sorted(_enrich_dir(folder).glob("*.md")) if storage_manager.page_file_path(p).exists()]
 
 
-def _enrich_count(names):
-    """실행 전 확인 — 고른 책에서 구글(Gemini)로 나갈 쪽 수를 먼저 보여 준다. 쪽 그림 전체(본문 포함)가 전송되므로
-    세어 본 목록 그대로일 때만 실행 버튼이 켜진다."""
-    off = gr.update(value=_ENRICH_BTN, interactive=False)
+def _enrich_list_update(folder):
+    folder = _enrich_dir(folder)
+    if not folder.is_dir():
+        return gr.update(choices=[], value=[]), f"<div class='note info'>{html.escape(str(folder))} 폴더가 없습니다.</div>"
+    names = _enrich_choices(folder)
+    return (gr.update(choices=names, value=[]),
+            f"<div>보강할 수 있는 책 {len(names)}권 — 고르지 않고 실행하면 전부 합니다(받아 둔 쪽은 건너뜁니다).</div>")
+
+
+def _enrich_set_dir(folder):
+    """대상 폴더를 바꾸면 이 PC 설정에 남긴다 — 다음에 열어도 그 폴더다. 기본(02_결과)이면 빈 값으로."""
+    folder = (folder or "").strip().strip('"')
+    same = not folder or Path(folder).resolve() == RESULTS_DIR.resolve()
+    config.save({"enrich_dir": "" if same else folder})
+    return folder or str(RESULTS_DIR), *_enrich_list_update(folder)
+
+
+def _enrich_set_out(folder):
+    folder = (folder or "").strip().strip('"')
+    config.save({"enrich_out_dir": folder})
+    return folder
+
+
+def _enrich_count(folder, names):
     if not names:
-        return "<div class='note info'>보강할 결과를 먼저 고르세요.</div>", [], off
-    if not figure_enrich.gemini_vision.is_available():
-        return ("<div class='note info'>Gemini API 키가 없거나 요금·인증 오류로 막혀 있습니다 — "
-                "③ 엔진 · API 키 탭을 확인하세요.</div>"), [], off
-    lines, books, total = [], [], 0
+        return _enrich_list_update(folder)[1]
+    if len(names) > _ENRICH_COUNT_MAX:
+        return f"<div>{len(names)}권을 골랐습니다 — 보낼 쪽은 실행하면서 책마다 셉니다.</div>"
+    folder, lines, total = _enrich_dir(folder), [], 0
+    agy_enrich.set_cache([folder / n for n in names])
     for name in names:
-        p = figure_enrich.plan(RESULTS_DIR / name)
-        if p["skip"]:
-            lines.append(f"<li>{html.escape(name)} — 건너뜀: {html.escape(p['skip'])}</li>")
-            continue
-        kept = p["targets"] - p["to_send"]
-        lines.append(f"<li>{html.escape(name)} — 표·도식 쪽 {p['targets']}쪽 · 보낼 쪽 {p['to_send']}쪽"
-                     + (f" (이미 받았거나 쪽 표지가 없는 {kept}쪽 제외)" if kept else "") + "</li>")
-        books.append(name)
-        total += p["to_send"]
-    if not books:
-        return f"<div class='note info'>보강할 대상이 없습니다<ul>{''.join(lines)}</ul></div>", [], off
-    head = (f"책 {len(books)}권 · {total}쪽의 쪽 그림(본문 포함)과 읽은 글자를 구글(Gemini)로 보냅니다. "
-            f"쪽당 약 11초, 요금이 듭니다." if total else
-            f"책 {len(books)}권 — 새로 보낼 쪽은 없습니다(받아 둔 보관분만 다시 끼웁니다).")
-    return (f"<div class='note info'>{head}<ul>{''.join(lines)}</ul></div>", books,
-            gr.update(value=f"{total}쪽 {_ENRICH_BTN}" if total else "보관분 다시 끼우기 ▶", interactive=True))
+        p = figure_enrich.plan(folder / name)
+        total += 0 if p["skip"] else p["to_send"]
+        lines.append(f"<li>{html.escape(name)} — " + (f"건너뜀: {html.escape(p['skip'])}" if p["skip"] else
+                     f"표·도식 쪽 {p['targets']}쪽 · 보낼 쪽 {p['to_send']}쪽") + "</li>")
+    return (f"<div class='note info'>책 {len(names)}권 · {total}쪽의 쪽 그림(본문 포함)과 읽은 글자를 "
+            f"Antigravity(구글)로 보냅니다.<ul>{''.join(lines)}</ul></div>")
 
 
-def _enrich_unenriched() -> list[str]:
-    """'보강 안 한 것 모두 선택' — 받아 둔 보관분(_재처리/_표도식/이름.json)이 없는 결과, 그리고 보관분이 있어도
-    중간에 멈춰 보낼 쪽이 남은 결과(Gemini 검토 2026-12-13). 쪽 세기는 보관분이 있는 책만 한다(로컬, 빠름)."""
-    out = []
-    for n in _enrich_choices():
-        if not figure_enrich.cache_path(RESULTS_DIR / n).exists():
-            out.append(n)
-            continue
-        p = figure_enrich.plan(RESULTS_DIR / n)
-        if not p["skip"] and p["to_send"] > 0:
-            out.append(n)
+def _enrich_unenriched(folder=None) -> list[str]:
+    """'보강 안 한 것 모두 선택' — 받아 둔 보관분이 없는 결과, 그리고 보관분이 있어도 중간에 멈춰 보낼 쪽이 남은
+    결과(Gemini 검토 2026-12-13). 쪽 세기는 보관분이 있는 책만 한다(로컬, 빠름)."""
+    folder, out = _enrich_dir(folder), []
+    names = _enrich_choices(folder)
+    agy_enrich.set_cache([folder / n for n in names])
+    for n in names:
+        if figure_enrich.cache_path(folder / n).exists():
+            p = figure_enrich.plan(folder / n)
+            if p["skip"] or not p["to_send"]:
+                continue
+        out.append(n)
     return out
 
 
+def _enrich_view(msg: str = ""):
+    """→ (진행 표, 실행·일시 멈춤·이어서 하기·중지 버튼) — 지금 단계에서 되는 버튼만 켠다."""
+    ph = agy_enrich.phase()
+    busy = ph in ("run", "pausing", "paused", "stopping")
+    note = (f"<div class='note info'>{html.escape(msg)}</div>" if msg else "") + agy_enrich.status_text()
+    return (note, *(gr.update(interactive=on) for on in
+                    (not busy, ph == "run", ph in ("pausing", "paused", "stopped"), ph in ("run", "pausing", "paused"))))
+
+
+def _enrich_start(folder, names, out, model):
+    folder, out = _enrich_dir(folder), (out or "").strip().strip('"')
+    if out and not Path(out).is_absolute():
+        return _enrich_view("저장 폴더는 전체 경로로 적어 주세요(예: D:/결과) — 「폴더 선택…」을 쓰면 편합니다.")
+    config.save({"enrich_model": model, "enrich_out_dir": out})
+    return _enrich_view(agy_enrich.launch([str(folder / n) for n in names] if names else [str(folder)],
+                                          model=model, out=out))
+
+
 def _enrich_alive() -> bool:
-    """앞 보강 스레드가 아직 쪽을 받는 중인가 — 그 사이 새로 시작하면 멈춤 표시가 풀려 앞 실행이 끝까지 보낸다."""
+    """① 처리 끝에 이은 앞 보강이 아직 쪽을 받는 중인가 — 그 사이 새로 시작하면 멈춤 표시가 풀려 앞 실행이 끝까지 보낸다."""
     return any(t.name == "figure-enrich" and t.is_alive() for t in threading.enumerate())
-
-
-def _enrich_table(rows: dict, done: bool = False, tail: str = "") -> str:
-    """파일별 진행 표 — 책 이름 · 상태(대기 / 진행 중 n/m쪽 / 결과 / 실패)."""
-    body = "".join(f"<tr><td>{html.escape(n)}</td><td>{html.escape(s)}</td></tr>" for n, s in rows.items())
-    left = sum(1 for s in rows.values() if s == "대기" or s.startswith("진행 중"))
-    head = f"표·도식 보강 {len(rows)}권" + ("" if done else f" — 남은 책 {left}권 (쪽마다 받아 두므로 멈춰도 다음에 이어서 합니다)")
-    return (f"<div class='note {'ok' if done else 'info'}'>{head}"
-            f"<table><tr><th>책</th><th>상태</th></tr>{body}</table>{tail}</div>")
-
-
-def _enrich_run(names, counted):
-    off = gr.update(value=_ENRICH_BTN, interactive=False)
-    # 센 뒤에 더 고른 책이 있으면(건너뜀 책 빼고) 말없이 빠지지 않게 다시 세게 한다(Gemini 검토 2026-12-13)
-    added = set(names or []) - set(counted or [])
-    if (not counted or set(counted) - set(names or [])
-            or any(not figure_enrich.plan(RESULTS_DIR / n)["skip"] for n in added)):
-        yield "<div class='note info'>고른 책이 바뀌었습니다 — 쪽 수를 다시 센 뒤 실행하세요.</div>", [], off
-        return
-    if _enrich_alive():
-        yield ("<div class='note info'>앞 보강이 보내던 쪽을 마무리하는 중입니다 — 잠시 뒤 다시 누르세요.</div>",
-               counted, gr.update())
-        return
-    figure_enrich.stop.clear()
-    backup = figure_enrich.BACKUP_ROOT / f"표도식보강_{time.strftime('%Y%m%d_%H%M%S')}"
-    rows = {n: "대기" for n in counted}
-    for name in counted:
-        if figure_enrich.stop.is_set():
-            rows[name] = "중단으로 시작하지 않음"
-            continue
-        box, state = {}, {"i": 0, "n": 0}
-
-        def work(name=name, box=box, state=state):
-            try:
-                box["r"] = figure_enrich.enrich(RESULTS_DIR / name, backup,
-                                                progress=lambda i, n: state.update(i=i, n=n))
-            except Exception as e:   # 한 권 실패로 나머지를 멈추지 않는다 — 원본은 바꾸기 전에 _백업 에 있다
-                box["e"] = f"{type(e).__name__}: {e}"
-
-        t = threading.Thread(target=work, name="figure-enrich", daemon=True)
-        t.start()
-        try:
-            while True:
-                rows[name] = f"진행 중 {state['i']}/{state['n'] or '?'}쪽"
-                yield _enrich_table(rows), [], off
-                t.join(2.0)
-                if not t.is_alive():
-                    break
-        finally:
-            if t.is_alive():     # 화면을 닫거나 실행이 취소되면 — 보내던 쪽까지만 받고 멈춘다
-                figure_enrich.stop.set()
-        if "e" in box:
-            rows[name] = f"⚠ 실패 — {box['e']}"
-            continue
-        r = box["r"]
-        bits = [r["status"], f"보강 {len(r['done'])}쪽", f"전송 {r['sent']}쪽"]
-        if r["failed"]:
-            bits.append(f"불합격 {len(r['failed'])}쪽(옛 글 그대로): "
-                        + ", ".join(f"{n}쪽 {w}" for n, w in list(r["failed"].items())[:5]))
-        if r["skipped"]:
-            bits.append(f"건너뜀 {len(r['skipped'])}쪽")
-        rows[name] = " · ".join(bits)
-    kept = f"<div>원본 보관: {html.escape(str(backup))}</div>" if backup.exists() else ""
-    yield _enrich_table(rows, done=True, tail=kept), [], off
 
 
 def _suspect_rows(book):
@@ -1804,17 +1770,15 @@ def process_full(
 
 
 def _enrich_summary(r: dict) -> str:
-    bits = [r["status"], f"보강 {len(r['done'])}쪽", f"구글 전송 {r['sent']}쪽"]
-    if r["failed"]:
-        bits.append(f"불합격 {len(r['failed'])}쪽(옛 글 그대로)")
-    if r["skipped"]:
-        bits.append(f"건너뜀 {len(r['skipped'])}쪽")
+    bits = [r["상태"], f"보강 {r['합격']}쪽", f"구글 전송 {r['보낼']}쪽"]
+    if r["불합격"]:
+        bits.append(f"불합격 {len(r['불합격'])}쪽(옛 글 그대로)")
     return " · ".join(bits)
 
 
 def _with_enrich(gen, enrich_on, file_obj):
     """① 처리 끝에 표·도식 보강을 잇는다(intent 2026-12-12, 선택 칸을 켰을 때만 — 켠 것이 구글 전송 동의다).
-    처리 결과(.md)마다 표·도식 쪽을 Gemini 로 다시 받아 바꿔 넣고 전송 쪽 수를 상태에 적는다.
+    처리 결과(.md)마다 표·도식 쪽을 Antigravity 로 다시 받아 바꿔 넣고 전송 쪽 수를 상태에 적는다.
     ② 일괄 처리는 이 함수를 거치지 않는다(로컬 전용)."""
     last = None
     for last in gen:
@@ -1826,17 +1790,17 @@ def _with_enrich(gen, enrich_on, file_obj):
     if not mds:
         yield (bar, status + "\n   표·도식 보강: 건너뜀 — 저장 형식이 md 일 때만 합니다.", preview, out, cont, imgs)
         return
-    if not figure_enrich.gemini_vision.is_available():
-        yield (bar, status + "\n   표·도식 보강: 건너뜀 — Gemini API 키가 없거나 막혀 있습니다(③ 탭).",
+    if (why := agy_enrich.ready()):
+        yield (bar, status + f"\n   표·도식 보강: 건너뜀 — {why} (② 탭의 「표·도식 보강」에서 따로 할 수 있습니다)",
                preview, out, cont, imgs)
         return
     uploads = {Path(f.name).name: Path(f.name) for f in _as_file_list(file_obj)
                if str(f.name).lower().endswith(".pdf")}
     if _enrich_alive():
-        yield (bar, status + "\n   표·도식 보강: 건너뜀 — 앞 보강이 아직 마무리 중입니다(교정 탭에서 다시 실행).",
+        yield (bar, status + "\n   표·도식 보강: 건너뜀 — 앞 보강이 아직 마무리 중입니다(② 탭에서 다시 실행).",
                preview, out, cont, imgs)
         return
-    figure_enrich.stop.clear()
+    agy_enrich.STOP.clear()
     notes = []
     for md in mds:
         try:     # 결과 파일을 못 읽어도 이미 끝난 처리 결과를 가리지 않게(Gemini 검토 2026-12-13)
@@ -1850,7 +1814,8 @@ def _with_enrich(gen, enrich_on, file_obj):
 
         def work(md=md, pdf=pdf, box=box, state=state):
             try:
-                box["r"] = figure_enrich.enrich(md, pdf=pdf, progress=lambda i, n: state.update(i=i, n=n))
+                box["r"] = agy_enrich.run_book(md, model=config.get("enrich_model"), pdf=pdf,
+                                               progress=lambda i, n: state.update(i=i, n=n))
             except Exception as e:   # 보강 실패가 이미 끝난 처리 결과를 가리지 않게
                 box["e"] = f"{type(e).__name__}: {e}"
 
@@ -1860,11 +1825,11 @@ def _with_enrich(gen, enrich_on, file_obj):
             while t.is_alive():
                 t.join(2.0)
                 yield (_progress_html(state["i"], state["n"], f"표·도식 보강 중 — {md.name}"),
-                       status + f"\n   표·도식 보강 중: {state['i']}/{state['n'] or '?'}쪽 (쪽당 약 15초, 구글 전송)",
+                       status + f"\n   표·도식 보강 중: {state['i']}/{state['n'] or '?'}쪽 (10쪽씩 묶어 보냄, 구글 전송)",
                        preview, out, cont, imgs)
         finally:
-            if t.is_alive():         # '처리 중단' — 보내던 쪽까지만 받고 멈춘다(받은 쪽은 보관돼 교정 탭에서 이어서)
-                figure_enrich.stop.set()
+            if t.is_alive():         # '처리 중단' — 보내던 쪽까지만 받고 멈춘다(받은 쪽은 보관돼 ② 탭에서 이어서)
+                agy_enrich.STOP.set()
         notes.append(f"   표·도식 보강({md.name}): "
                      + (_enrich_summary(box["r"]) if "r" in box else f"⚠ 실패 — {box.get('e', '알 수 없음')}"))
     yield (bar, "\n".join([status, *notes]), preview, out, cont, imgs)
@@ -1896,7 +1861,7 @@ def _full_or_queue(
                             {"cleanup": cleanup, "front_matter": front_matter})
         yield (_progress_html(0, 0, "대기열에 추가됨"),
                "② 일괄 처리 대기열이 돌고 있어 끝에 추가했습니다. ② 탭에서 진행 상황을 볼 수 있습니다.\n"
-               "(대기열로 넘어간 파일은 표·도식 보강을 하지 않습니다 — 끝난 뒤 ② 교정 탭에서 실행하세요.)",
+               "(대기열로 넘어간 파일은 표·도식 보강을 하지 않습니다 — 끝난 뒤 ② 처리 탭의 「표·도식 보강」에서 실행하세요.)",
                "", None, gr.update(visible=False), None)
         return
     batch_runner.direct_running.set()
@@ -2509,10 +2474,10 @@ def build_ui() -> gr.Blocks:
                                 info="문장 정제가 켜져 있을 때만 동작합니다. 끄면(기본) 부속물을 그대로 둡니다.",
                             )
                             enrich_chk = gr.Checkbox(
-                                label="표·도식 보강 — 표·도식이 있는 쪽을 Gemini 로 다시 받아 바꿔 넣기 (구글 전송·유료)",
+                                label="표·도식 보강 — 표·도식이 있는 쪽을 Antigravity 로 다시 받아 바꿔 넣기 (구글 전송·구독 한도)",
                                 value=False,
                                 info="전체 처리 끝에 이어서 합니다. 표·도식이 감지된 쪽의 그림 전체(본문 포함)가 구글로 "
-                                     "전송됩니다 — 표가 많은 책은 수십~백여 쪽, 쪽당 약 15초. 저장 형식이 md 일 때만 "
+                                     "전송됩니다. Antigravity 앱이 켜져 있어야 합니다. 저장 형식이 md 일 때만 "
                                      "동작하고, 끝나면 전송한 쪽 수를 알려 줍니다. ② 일괄 처리에는 적용되지 않습니다.",
                             )
                             fmt_input = gr.Radio(label="저장 형식", choices=_FMT_CHOICES,
@@ -2643,35 +2608,38 @@ def build_ui() -> gr.Blocks:
                                 with gr.Row():
                                     batch_stop_btn = gr.Button("대기열 전체 중단 ■", variant="stop", size="sm")
                                     batch_clear_btn = gr.Button("끝난 항목 지우기", size="sm")
-                                gr.HTML(_step_head(4, "표·도식 보강",
-                                        "처리가 끝난 결과에서 표·도식이 있는 쪽만 Gemini 로 다시 받아, 표는 칸 구조대로·도식은 "
-                                        "글자 도식(→ ↓ ├─)으로 바꿔 넣습니다. 일괄 처리와 달리 그 쪽의 그림 전체(본문 포함)가 "
-                                        "구글로 전송되고 요금이 듭니다. 책을 고르면 보낼 쪽 수가 바로 나오니 확인한 뒤 실행하세요. "
-                                        "응답이 이상한 쪽은 고치지 않고, 원본은 _백업 폴더에 보관합니다."))
+                                gr.HTML(_step_head(4, "표·도식 보강 — Antigravity(구독)",
+                                        "처리가 끝난 결과에서 표·도식이 있는 쪽만 켜 둔 Antigravity 앱으로 다시 받아, 표는 칸 구조대로·"
+                                        "도식은 글자 상자 그림(┌─┐ ├──▶)으로 바꿔 넣습니다. 그 쪽의 그림 전체(본문 포함)가 구글로 전송됩니다"
+                                        "(따로 내는 요금 없음, 구독 한도 안). 화면을 닫아도 계속 돌고, 이상한 응답은 넣지 않습니다."))
+                                gr.HTML("<b>대상 폴더</b> — 보강할 결과(.md)가 있는 곳")
                                 with gr.Row():
-                                    enrich_run_btn = gr.Button(_ENRICH_BTN, variant="primary", scale=2,
-                                                               interactive=False)
-                                    enrich_stop_btn = gr.Button("중단", size="sm")
+                                    enrich_dir = gr.Textbox(show_label=False, scale=5,
+                                                            value=lambda: config.get("enrich_dir") or str(RESULTS_DIR),
+                                                            placeholder="결과 폴더 경로 — 직접 입력 후 Enter")
+                                    enrich_dir_btn = gr.Button("폴더 선택…", size="sm", scale=1)
+                                gr.HTML("<b>저장 폴더</b> — 비워 두면 대상 파일에 바로 넣습니다(원본은 _백업 에 보관)")
+                                with gr.Row():
+                                    enrich_out = gr.Textbox(show_label=False, scale=5,
+                                                            value=lambda: config.get("enrich_out_dir") or "",
+                                                            placeholder="비움 = 대상 파일에 바로 반영")
+                                    enrich_out_btn = gr.Button("폴더 선택…", size="sm", scale=1)
+                                enrich_model = gr.Dropdown(label="모델", choices=[(v, k) for k, v in agy_enrich.MODELS.items()],
+                                                           value=lambda: config.get("enrich_model"), interactive=True)
+                                with gr.Row():
+                                    enrich_run_btn = gr.Button("보강 실행 ▶", variant="primary", scale=2)
+                                    enrich_pause_btn = gr.Button("일시 멈춤", size="sm", interactive=False)
+                                    enrich_resume_btn = gr.Button("이어서 하기", size="sm", interactive=False)
+                                    enrich_stop_btn = gr.Button("중지 ■", variant="stop", size="sm", interactive=False)
+                                enrich_status = gr.HTML("")
+                                enrich_sig = gr.State("")       # 바뀔 때만 다시 그린다
                                 with gr.Row():
                                     enrich_pick_btn = gr.Button("보강 안 한 것 모두 선택", size="sm")
-                                    enrich_all_btn = gr.Button("전체 선택", size="sm")
                                     enrich_none_btn = gr.Button("선택 해제", size="sm")
                                     enrich_refresh_btn = gr.Button("새로고침", size="sm")
                                 enrich_note = gr.HTML("")
-                                enrich_counted = gr.State([])
                                 enrich_list = gr.CheckboxGroup(show_label=False, choices=[], value=[],
                                                                elem_classes=["batch-list", "queue-list"])
-                                gr.HTML(_step_head(5, "표·도식 보강 — Antigravity(구독)",
-                                        "Gemini API 대신 켜 둔 Antigravity 앱으로 보강합니다(요금 없음, 구독 한도 안에서 flash 모델). "
-                                        "폴더의 책마다 표·도식 쪽을 최대 30쪽씩 묶어 보내고, 합격한 쪽만 끼웁니다. "
-                                        "따로 도는 프로그램으로 실행하므로 이 화면을 닫아도 계속되고, 멈추면 다시 눌러 이어서 합니다. "
-                                        "원본은 _백업 폴더에 보관합니다."))
-                                agy_dir = gr.Textbox(show_label=False, value=_agy_default_dir,
-                                                     placeholder="보강할 결과 폴더(md 가 있는 곳)")
-                                with gr.Row():
-                                    agy_run_btn = gr.Button("Antigravity 로 보강 실행 ▶", variant="primary", scale=2)
-                                    agy_refresh_btn = gr.Button("진행 새로고침", size="sm")
-                                agy_note = gr.HTML(_agy_status)
 
                     with gr.Tab("교정"):
                         with gr.Row(equal_height=False):
@@ -2978,16 +2946,7 @@ def build_ui() -> gr.Blocks:
             return folder, *_batch_load(folder, query, status, [])
 
         def _batch_pick_dir(current: str, query: str, status: str):
-            # 이 PC에서 도는 로컬 서버라 Windows 폴더 선택 창을 서버 쪽에서 띄운다.
-            import tkinter as tk
-            from tkinter import filedialog
-            root = tk.Tk()
-            root.withdraw()
-            root.attributes("-topmost", True)   # 브라우저 뒤에 숨지 않게
-            chosen = filedialog.askdirectory(parent=root, title="입력 폴더 선택",
-                                             initialdir=current if current and Path(current).is_dir() else None)
-            root.destroy()
-            return _batch_set_dir(str(Path(chosen)) if chosen else current, query, status)
+            return _batch_set_dir(_ask_dir("입력 폴더 선택", current), query, status)
 
         def _batch_submit(names, lang, fmt, no_pre, no_fb, no_fig, llm_c, llm_b, key, vf, cleanup, fm, folder,
                           query, status):
@@ -3084,24 +3043,35 @@ def build_ui() -> gr.Blocks:
         remake_refresh_btn.click(fn=_remake_view, outputs=[remake_list])
         remake_all_btn.click(fn=lambda: gr.update(value=[v for _, v in _remake_choices()]), outputs=[remake_list])
         remake_run_btn.click(fn=_remake_run, inputs=[remake_list], outputs=[remake_note])
-        # 표·도식 보강 (intent 2026-12-12) — 고르면 그 자리에서 쪽을 세고, 세어 본 목록일 때만 실행 버튼이 켜진다
-        _enrich_view = lambda: (gr.update(choices=_enrich_choices(), value=[]), [],     # noqa: E731
-                                gr.update(value=_ENRICH_BTN, interactive=False))
-        enrich_view_io = {"outputs": [enrich_list, enrich_counted, enrich_run_btn]}
-        batch_tab.select(fn=_enrich_view, **enrich_view_io)
-        enrich_refresh_btn.click(fn=_enrich_view, **enrich_view_io)
-        enrich_io = {"outputs": [enrich_note, enrich_counted, enrich_run_btn]}
-        enrich_list.change(fn=_enrich_count, inputs=[enrich_list], trigger_mode="always_last", **enrich_io)
-        enrich_pick_btn.click(fn=lambda: gr.update(value=_enrich_unenriched()), outputs=[enrich_list])
-        enrich_all_btn.click(fn=lambda: gr.update(value=_enrich_choices()), outputs=[enrich_list])
+        # 표·도식 보강 (intent 2026-12-12) — 폴더·모델을 골라 따로 도는 프로그램을 띄우고 멈춤·재개를 시킨다
+        enrich_list_io = {"inputs": [enrich_dir], "outputs": [enrich_list, enrich_note]}
+        batch_tab.select(fn=_enrich_list_update, **enrich_list_io)
+        enrich_refresh_btn.click(fn=_enrich_list_update, **enrich_list_io)
+        enrich_dir_io = {"inputs": [enrich_dir], "outputs": [enrich_dir, enrich_list, enrich_note]}
+        enrich_dir.submit(fn=_enrich_set_dir, **enrich_dir_io)
+        enrich_dir_btn.click(fn=lambda d: _enrich_set_dir(_ask_dir("보강할 결과 폴더 선택", d)), **enrich_dir_io)
+        enrich_out.submit(fn=_enrich_set_out, inputs=[enrich_out], outputs=[enrich_out])
+        enrich_out_btn.click(fn=lambda d: _enrich_set_out(_ask_dir("저장 폴더 선택", d)),
+                             inputs=[enrich_out], outputs=[enrich_out])
+        enrich_list.change(fn=_enrich_count, inputs=[enrich_dir, enrich_list], outputs=[enrich_note],
+                           trigger_mode="always_last")
+        enrich_pick_btn.click(fn=lambda d: gr.update(value=_enrich_unenriched(d)), inputs=[enrich_dir],
+                              outputs=[enrich_list])
         enrich_none_btn.click(fn=lambda: gr.update(value=[]), outputs=[enrich_list])
-        enrich_run_btn.click(fn=_enrich_run, inputs=[enrich_list, enrich_counted], **enrich_io)
-        agy_run_btn.click(fn=_agy_run, inputs=[agy_dir], outputs=[agy_note])
-        agy_refresh_btn.click(fn=_agy_status, outputs=[agy_note])
-        batch_tab.select(fn=_agy_status, outputs=[agy_note])
-        enrich_stop_btn.click(fn=lambda: (figure_enrich.stop.set(),
-                                          "<div class='note info'>지금 보내는 쪽까지만 받고 멈춥니다…</div>")[1],
-                              outputs=[enrich_note])
+        enrich_btns = [enrich_status, enrich_run_btn, enrich_pause_btn, enrich_resume_btn, enrich_stop_btn]
+        enrich_run_btn.click(fn=_enrich_start, inputs=[enrich_dir, enrich_list, enrich_out, enrich_model],
+                             outputs=enrich_btns)
+        enrich_pause_btn.click(fn=lambda: _enrich_view(agy_enrich.pause()), outputs=enrich_btns)
+        enrich_resume_btn.click(fn=lambda: _enrich_view(agy_enrich.resume()), outputs=enrich_btns)
+        enrich_stop_btn.click(fn=lambda: _enrich_view(agy_enrich.stop()), outputs=enrich_btns)
+
+        def _enrich_tick(sig):
+            view = _enrich_view()
+            now = view[0] + agy_enrich.phase()
+            return (*(view if now != sig else [gr.skip()] * len(view)), now)
+
+        batch_tab.select(fn=lambda: _enrich_view(), outputs=enrich_btns)
+        batch_timer.tick(fn=_enrich_tick, inputs=[enrich_sig], outputs=[*enrich_btns, enrich_sig])
         suspect_book.change(fn=_suspect_rows, inputs=[suspect_book], outputs=[suspect_table, suspect_note])
         suspect_add_btn.click(fn=_suspect_register, inputs=[suspect_book, suspect_table],
                               outputs=[suspect_table, suspect_note])

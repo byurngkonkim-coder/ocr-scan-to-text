@@ -1,18 +1,18 @@
-"""표·도식 보강(intent 2026-12-12) — 표·도식이 있는 쪽만 Gemini 로 다시 받아 그 쪽 구간을 바꿔 넣는다.
-Gemini 는 가짜 응답으로 바꿔 시험한다. 지켜야 할 것: 대상이 아닌 쪽은 글자 그대로, 불합격 응답은 받지 않는다,
-고치기 전 사본을 남긴다, 보관분으로 다시 끼울 때는 Gemini 를 부르지 않는다."""
+"""표·도식 보강(intent 2026-12-12) — 표·도식이 있는 쪽만 다시 받아 그 쪽 구간을 바꿔 넣는다.
+보내는 쪽(Antigravity)은 가짜 답으로 바꿔 시험한다. 지켜야 할 것: 대상이 아닌 쪽은 글자 그대로, 불합격 응답은 받지 않는다,
+고치기 전 사본을 남긴다, 보관분으로 다시 끼울 때는 다시 보내지 않는다."""
 import json
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from core import figure_enrich, gemini_vision, page_store, storage_manager
+from core import figure_enrich, page_store, storage_manager
 from core.types import OCREngine, PageResult
+from tools import agy_enrich
 
 _S5 = "다섯째 쪽의 본문 문장이다. 이 문장은 다음 쪽으로 넘어가서 끝난다."
 _S6 = "표가 있는 쪽의 첫 온전한 문장이다. 구분 수출 수입 건수 10 20\n\n마지막 문장은 일곱째 쪽에서 끝이 난다."
@@ -33,12 +33,8 @@ def _pages(figs=(6,)):
             for n, t in _RAW.items()]
 
 
-def _resp(text, finish="STOP"):
-    return SimpleNamespace(text=text, usage_metadata=None,
-                           candidates=[SimpleNamespace(finish_reason=f"FinishReason.{finish}")])
-
-
-def _env(tmp_path, monkeypatch, responses, figs=(6,)):
+def _env(tmp_path, monkeypatch, answers, figs=(6,)):
+    """→ (결과 파일, 보낸 질문 목록). answers: 차례로 돌려줄 p6 글(묶음 하나에 한 쪽)."""
     res = tmp_path / "02_결과"
     res.mkdir()
     up = tmp_path / "uploads"
@@ -51,18 +47,16 @@ def _env(tmp_path, monkeypatch, responses, figs=(6,)):
     monkeypatch.setattr(figure_enrich, "find_pdf", lambda md_path, meta: tmp_path / "책_저자.pdf")
     monkeypatch.setattr(figure_enrich, "_render", lambda pdf, n: Image.new("RGB", (40, 60), "white"))
     monkeypatch.setattr(figure_enrich, "_after_write", lambda md_path, text: None)
+    monkeypatch.setattr(figure_enrich, "page_count", lambda pdf: 9)
+    monkeypatch.setattr(agy_enrich, "WORK", tmp_path / "작업")
+    monkeypatch.setattr(agy_enrich, "IMG_ROOT", tmp_path / "그림")
     calls = []
-    it = iter(responses)
+    left = list(answers)
 
-    def generate_content(**kw):
-        calls.append(kw)
-        r = next(it)
-        if isinstance(r, Exception):
-            raise r
-        return r
-    monkeypatch.setattr(gemini_vision, "_blocked", None)
-    monkeypatch.setattr(gemini_vision, "_get_client",
-                        lambda: SimpleNamespace(models=SimpleNamespace(generate_content=generate_content)))
+    def ask(q, model):
+        calls.append(q.read_text(encoding="utf-8"))
+        return f"=== p6 ===\n{left.pop(0)}\n"
+    monkeypatch.setattr(agy_enrich, "ask_agy", ask)
     return md, calls
 
 
@@ -118,10 +112,10 @@ def test_same_book_cache_is_reused_without_sending(tmp_path, monkeypatch):
 
 
 def test_only_target_page_is_replaced_and_neighbours_stay(tmp_path, monkeypatch):
-    md, calls = _env(tmp_path, monkeypatch, [_resp(_G6)])
-    row = figure_enrich.enrich(md)
+    md, calls = _env(tmp_path, monkeypatch, [_G6])
+    row = agy_enrich.run_book(md)
     out = md.read_text(encoding="utf-8")
-    assert len(calls) == 1 and row["done"] == [6] and not row["failed"]
+    assert len(calls) == 1 and row["합격"] == 1 and not row["불합격"]
     # 앞뒤 쪽과 머리말은 글자 그대로
     assert out.startswith(f"> **문서 정보** — 시험\n\n# 제1장 시험\n\n[p.5]\n{_S5}\n[p.6]\n")
     assert out.endswith(f"\n[p.7]\n{_S7}\n")
@@ -134,15 +128,15 @@ def test_only_target_page_is_replaced_and_neighbours_stay(tmp_path, monkeypatch)
 
 
 def test_backup_kept_and_cache_reused_without_gemini(tmp_path, monkeypatch):
-    md, calls = _env(tmp_path, monkeypatch, [_resp(_G6)])
-    figure_enrich.enrich(md)
+    md, calls = _env(tmp_path, monkeypatch, [_G6])
+    agy_enrich.run_book(md)
     first = md.read_text(encoding="utf-8")
     backups = list((tmp_path / "_백업").glob("*/*.md"))
     assert len(backups) == 1 and backups[0].read_text(encoding="utf-8") == _MD
     assert "표도식보강_" in backups[0].parent.name
     # 다시 실행 — 보관분이 있어 Gemini 를 부르지 않고 결과도 같다
-    row = figure_enrich.enrich(md)
-    assert len(calls) == 1 and row["sent"] == 0 and md.read_text(encoding="utf-8") == first
+    row = agy_enrich.run_book(md)
+    assert len(calls) == 1 and row["보낼"] == 0 and md.read_text(encoding="utf-8") == first
     # 재처리로 옛 글로 돌아간 뒤에도 보관분만으로 다시 끼운다
     md.write_text(_MD, encoding="utf-8")
     row = figure_enrich.resplice(md)
@@ -150,50 +144,40 @@ def test_backup_kept_and_cache_reused_without_gemini(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("resp, why", [
-    (_resp("", "RECITATION"), "RECITATION"),
-    (_resp("표가 있는 쪽"), "글자"),                                     # 분량 부족
-    (_resp("전혀 다른 내용을 길게 지어낸 글이다. " * 6), "글자"),            # 읽은 글자와 안 맞음
+    ("", "답에 이 쪽이 없음"),
+    ("표가 있는 쪽", "글자"),                                     # 분량 부족
+    ("전혀 다른 내용을 길게 지어낸 글이다. " * 6, "글자"),            # 읽은 글자와 안 맞음
 ])
 def test_bad_response_leaves_page_untouched(tmp_path, monkeypatch, resp, why):
     md, calls = _env(tmp_path, monkeypatch, [resp, resp])
-    row = figure_enrich.enrich(md)
+    row = agy_enrich.run_book(md)
     assert md.read_text(encoding="utf-8") == _MD
-    assert row["done"] == [] and why in row["failed"][6]
+    assert row["합격"] == 0 and why in row["불합격"][6]
     assert not (tmp_path / "_백업").exists()        # 바뀐 것이 없으면 사본도 만들지 않는다
-
-
-def test_billing_error_stops_remaining_calls(tmp_path, monkeypatch):
-    """요금·인증 오류(402)면 남은 쪽을 보내지 않는다 — 쪽마다 실패 요금이 쌓이지 않게."""
-    err = RuntimeError("402 결제 필요")
-    err.code = 402
-    md, calls = _env(tmp_path, monkeypatch, [err, _resp(_G6)], figs=(6, 7))
-    row = figure_enrich.enrich(md)
-    assert len(calls) == 1 and row["done"] == [] and "중단" in row["status"]
-    assert md.read_text(encoding="utf-8") == _MD
 
 
 def test_page_without_mark_is_skipped(tmp_path, monkeypatch):
     """쪽 표지가 없는 쪽은 구간을 알 수 없다 — 보내지도 고치지도 않는다."""
-    md, calls = _env(tmp_path, monkeypatch, [_resp(_G6)])
+    md, calls = _env(tmp_path, monkeypatch, [_G6])
     text = _MD.replace("[p.6]\n", "")
     md.write_text(text, encoding="utf-8")
-    row = figure_enrich.enrich(md)
-    assert len(calls) == 0 and md.read_text(encoding="utf-8") == text and "표지" in row["skipped"][6]
+    row = agy_enrich.run_book(md)
+    assert len(calls) == 0 and md.read_text(encoding="utf-8") == text and row["보낼"] == 0
 
 
 def test_segment_swallowing_next_page_is_skipped(tmp_path, monkeypatch):
     """다음 쪽 표지가 없어 구간에 뒤 쪽 글이 섞여 있으면 통째로 바꾸지 않는다(뒤 쪽 글 소실 방지)."""
-    md, calls = _env(tmp_path, monkeypatch, [_resp(_G6)], figs=(5,))
+    md, calls = _env(tmp_path, monkeypatch, [_G6], figs=(5,))
     text = _MD.replace("[p.6]\n", "")
     md.write_text(text, encoding="utf-8")
-    row = figure_enrich.enrich(md)
-    assert len(calls) == 0 and md.read_text(encoding="utf-8") == text and 5 in row["skipped"]
+    row = agy_enrich.run_book(md)
+    assert len(calls) == 0 and md.read_text(encoding="utf-8") == text and row["보낼"] == 0
 
 
 def test_table_only_page_without_mark_is_not_swallowed(tmp_path, monkeypatch):
     """표만 있는 쪽은 판독 원문이 자리표시뿐이라 쪽 표지가 없고 표가 앞 구간에 들어 있다 — 앞 쪽을 바꾸면
     그 표가 사라진다(실물: 서술편 235·406쪽, 매킨지 110쪽 표 29줄). 표 기록도 '뒤 쪽 글'로 보고 건너뛴다."""
-    md, calls = _env(tmp_path, monkeypatch, [_resp(_G6)])
+    md, calls = _env(tmp_path, monkeypatch, [_G6])
     table7 = "| 품목 | 단가 | 수량 |\n| --- | --- | --- |\n| 원단 | 300 | 50 |"
     text = _MD.replace(f"[p.7]\n{_S7}\n", f"{table7}\n")
     md.write_text(text, encoding="utf-8")
@@ -201,27 +185,27 @@ def test_table_only_page_without_mark_is_not_swallowed(tmp_path, monkeypatch):
     pages[2].raw_text, pages[2].figures = "⟨TABLE:7-1⟩", [f"[표 1]\n{table7}"]
     page_store.save(storage_manager.page_file_path(md), pages, {"source": "책_저자.pdf", "total_pages": 9})
     assert figure_enrich.plan(md)["to_send"] == 0
-    row = figure_enrich.enrich(md)
-    assert len(calls) == 0 and md.read_text(encoding="utf-8") == text and 6 in row["skipped"]
+    row = agy_enrich.run_book(md)
+    assert len(calls) == 0 and md.read_text(encoding="utf-8") == text and row["보낼"] == 0
     # 보관분이 이미 있어도(고치기 전에 받은 쪽) 다시 끼울 때 표를 지우지 않는다
     figure_enrich._write_cache(md, {"6": {"md": _G6}})
     assert table7 in figure_enrich.apply_cached(text, md)[0]
 
 
 def test_plan_counts_pages_to_send(tmp_path, monkeypatch):
-    md, calls = _env(tmp_path, monkeypatch, [_resp(_G6)], figs=(6, 7))
+    md, calls = _env(tmp_path, monkeypatch, [_G6], figs=(6, 7))
     p = figure_enrich.plan(md)
     assert p["targets"] == 2 and p["to_send"] == 2 and not p["skip"]
-    figure_enrich.enrich(md, only=[6])
-    assert len(calls) == 1 and figure_enrich.plan(md)["to_send"] == 1
+    figure_enrich._write_cache(md, {"6": {"md": _G6}})
+    assert figure_enrich.plan(md)["to_send"] == 1
 
 
 def test_no_page_file_means_no_target(tmp_path, monkeypatch):
     md, calls = _env(tmp_path, monkeypatch, [])
     storage_manager.page_file_path(md).unlink()
     assert figure_enrich.plan(md)["skip"]
-    row = figure_enrich.enrich(md)
-    assert len(calls) == 0 and row["done"] == [] and md.read_text(encoding="utf-8") == _MD
+    row = agy_enrich.run_book(md)
+    assert len(calls) == 0 and "건너뜀" in row["상태"] and md.read_text(encoding="utf-8") == _MD
 
 
 def test_headings_follow_old_result_and_diagram_gets_page_note():
@@ -236,8 +220,8 @@ def test_headings_follow_old_result_and_diagram_gets_page_note():
 
 def test_apply_cached_on_fresh_text_needs_no_gemini(tmp_path, monkeypatch):
     """재처리·다시 만들기가 새로 만든 글(옛 글)에 보관분을 다시 끼운다 — 파일은 건드리지 않고 글만 돌려준다."""
-    md, calls = _env(tmp_path, monkeypatch, [_resp(_G6)])
-    figure_enrich.enrich(md)
+    md, calls = _env(tmp_path, monkeypatch, [_G6])
+    agy_enrich.run_book(md)
     enriched = md.read_text(encoding="utf-8")
     text, rep = figure_enrich.apply_cached(_MD, md)
     assert text == enriched and rep["done"] == [6] and len(calls) == 1
@@ -388,7 +372,89 @@ def test_code_fence_stripped():
 
 
 def test_cache_file_is_valid_json(tmp_path, monkeypatch):
-    md, _ = _env(tmp_path, monkeypatch, [_resp(_G6)])
-    figure_enrich.enrich(md)
+    md, _ = _env(tmp_path, monkeypatch, [_G6])
+    agy_enrich.run_book(md)
     data = json.loads(figure_enrich.cache_path(md).read_text(encoding="utf-8"))
     assert _TABLE in data["6"]["md"]
+
+
+# ── 2026-12-19: 도식이 MD 보기 화면에서 한 문단으로 뭉개지던 것, 감지가 놓친 그림 제목 ──
+
+_DIAGRAM = "앞 문단이다.\n\n[도식]\n팀장\n├─ 개발\n└─ 운영\n\n[연결]\n팀장 -> 개발\n팀장 -> 운영\n(도식 원본: PDF 6쪽)\n\n뒤 문단이다."
+
+
+def test_diagram_goes_into_a_code_box_once():
+    out = figure_enrich.fence_diagrams(_DIAGRAM)
+    assert out == ("앞 문단이다.\n\n[도식]\n```text\n┌──────┐\n│ 팀장 │\n└──┬───┘\n   ├──▶ [ 개발 ]\n   └──▶ [ 운영 ]\n```\n"
+                   "(도식 원본: PDF 6쪽)\n\n뒤 문단이다.")
+    assert figure_enrich.fence_diagrams(out) == out
+
+
+def test_diagram_without_edges_boxes_only_itself():
+    """[연결] 이 없는 도식은 첫 빈 줄까지만 — 뒤 본문과 다음 쪽 도식은 상자에 들어가지 않는다."""
+    text = "[도식]\n가 → 나\n\n본문 문단이다.\n[p.7]\n[도식]\n다 → 라\n\n[연결]\n다 -> 라\n\n끝 문단이다."
+    out = figure_enrich.fence_diagrams(text)
+    assert "```text\n가 → 나\n```\n\n본문 문단이다.\n[p.7]" in out
+    assert "│ 다   │" in out and out.endswith("```\n\n끝 문단이다.")
+    assert figure_enrich.fence_diagrams("도식이 없는 글\n[연결] 이라는 말") == "도식이 없는 글\n[연결] 이라는 말"
+
+
+def test_enriching_twice_with_a_diagram_changes_nothing(tmp_path, monkeypatch):
+    answer = _G6.replace(_TABLE, _TABLE + "\n\n[도식]\n수출 → 수입\n\n[연결]\n수출 -> 수입")
+    md, calls = _env(tmp_path, monkeypatch, [answer])
+    agy_enrich.run_book(md, model="flash")
+    first = md.read_text(encoding="utf-8")
+    assert "│ 수출 │\n└──┬───┘\n   │\n   ▼\n┌──────┐\n│ 수입 │" in first and first.count("```") == 2
+    assert first.count("(도식 원본: PDF 6쪽)") == 1 and "[연결]" not in first
+    agy_enrich.run_book(md, model="flash")
+    assert md.read_text(encoding="utf-8") == first and len(calls) == 1
+
+
+def test_book_enriched_in_the_old_shape_is_redrawn_in_place(tmp_path, monkeypatch):
+    """평문 도식으로 이미 끼운 책 — 보내지 않고 상자 그림으로 바뀌며, 앞뒤 쪽과 쪽 경계 글은 그대로다."""
+    answer = _G6.replace(_TABLE, "[도식]\n" + "\n".join(f"단계{i} →" for i in range(9)) + "\n\n[연결]\n"
+                         + "\n".join(f"단계{i} -> 단계{i + 1}" for i in range(8)))
+    md, calls = _env(tmp_path, monkeypatch, [])
+    figure_enrich._write_cache(md, {"6": {"md": answer}})
+    raw, figs = {p.page_num: p.raw_text for p in _pages()}, {p.page_num: p.figures for p in _pages()}
+    md.write_text(figure_enrich.splice(_MD, {6: answer}, raw, figs)[0], encoding="utf-8")
+    agy_enrich.run_book(md)
+    out = md.read_text(encoding="utf-8")
+    assert calls == [] and out.count("│ 단계3 │") == 1 and "->" not in out
+    assert out.count("넘어가서 끝난다") == 1 and out.count("마지막 문장은 일곱째") == 1 and out.endswith(f"\n[p.7]\n{_S7}\n")
+    assert out.count("(도식 원본: PDF 6쪽)") == 1
+
+
+def test_single_paragraph_page_glued_to_next_page_text_is_not_spliced_again():
+    """쪽 글이 문단 하나이고 뒤 쪽 조각이 같은 줄에 붙은 쪽 — 돌릴 때마다 문단이 또 붙었다(실물: 판매의원리2 36쪽)."""
+    para = "복잡한 사람들에게 복잡한 상품을 판매하기란 무척 어려운 일이다. " * 5 + "이와 같이 창의력은 가"
+    text = f"머리\n\n# 판매의 원리\n\n[p.6]\n{para}경쟁시장에서 어려운 일이기도하다.\n[p.7]\n사람들이 설득당한다.\n"
+    raw = {6: para, 7: "경쟁시장에서 어려운 일이기도하다. 사람들이 설득당한다."}
+    new = {6: f"6장\n\n# 판매의 원리 1:\n# 구매촉진요소와 시장조사\n\n{para}"}
+    assert figure_enrich.splice(text, new, raw)[0] == text
+    # 표가 있는 쪽은 본문이 이미 같아도 표를 끼워야 한다
+    table = {6: new[6] + "\n\n| 구분 | 값 |\n| --- | --- |\n| 원가 | 100 |\n| 이익 | 200 |"}
+    assert "| 원가 | 100 |" in figure_enrich.splice(text, table, raw)[0]
+
+
+@pytest.mark.parametrize("line, hit", [
+    ("그림 3-15 경영실적 분석의 기본 순서", True), ("[그림 4-1]프로세스 경영 구축 방법론 프레임워크", True),
+    ("<도표2-11 이베이의 진화-성공과 실패>", True), ("[그림1-1]성장경로에따른사회 구분", True),
+    ("그림 12-2 정보기획팀의 조직 구성", True), ("도표4-5 가격표", True),
+    # 그림을 가리키는 본문 문장은 제목이 아니다
+    ("그림 19-2에서 나일사하라어족의 분포 지역이 분산되어 있는 것도", False),
+    ("[그림9-5는위험발생확률과 관리의 기준을정하기 위한 그래프이다.", False),
+    ("[그림6-10] 참조)를 사용해, 고객 만족도(3개 지표)와", False),
+    ("<도표11-7> 같은 도표들은 굉장히 많은 데이터를 바탕으로", False),
+    ("그림을 그리는 사람은 많다", False),
+])
+def test_numbered_figure_title_makes_the_page_a_target(line, hit):
+    assert bool(figure_enrich.targets([_plain(1, "본문 문장이다.\n" + line)])) is hit
+
+
+def test_out_folder_keeps_the_original_file(tmp_path, monkeypatch):
+    md, _ = _env(tmp_path, monkeypatch, [_G6])
+    out = tmp_path / "다른 폴더"
+    agy_enrich.run_book(md, out_dir=out)
+    assert md.read_text(encoding="utf-8") == _MD and _TABLE in (out / md.name).read_text(encoding="utf-8")
+    assert not (tmp_path / "_백업").exists()

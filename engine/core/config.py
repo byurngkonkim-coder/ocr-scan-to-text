@@ -42,6 +42,7 @@ _DEFAULTS: dict = {
     "cleanup_chunk_chars": 4000,          # 정제 1회 호출당 목표 문자 수(페이지 누적)
     "parallel_workers": 4,                # 한 파일 안에서 동시에 보내는 정제 구간·Vision 쪽 수(1=차례대로)
     "batch_workers": 2,                   # ② 일괄 처리에서 동시에 처리하는 파일 수(1=한 건씩)
+    "enrich_model": "auto",               # 표·도식 보강 모델 — tools/agy_enrich.MODELS
     "remove_front_matter": False,         # 표제지·판권·차례 등 앞뒤 부속물까지 제거(기본 보존)
     # ── 여백 마진 제거 필터 ──────────────────────────────────────────────────
     "enable_margin_filter": False,        # 머리글·바닥글·쪽번호 영역 물리 필터 활성화 여부
@@ -83,7 +84,7 @@ def atomic_write_json(path: Path, data) -> None:
 # ── PC별 값 ───────────────────────────────────────────────────────────────────
 # config.json 은 git 으로 두 PC 가 공유한다. PC마다 다른 절대경로를 거기 두면 한쪽이 바꿀 때마다
 # 다른 PC 의 pull 이 막혀(2026-12-09 batch_input_dir) git 에 올리지 않는 config.local.json 에 둔다.
-_LOCAL_KEYS = {"batch_input_dir"}
+_LOCAL_KEYS = {"batch_input_dir", "enrich_dir", "enrich_out_dir"}
 
 
 def _local_file() -> Path:
