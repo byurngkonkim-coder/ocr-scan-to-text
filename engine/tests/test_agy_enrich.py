@@ -24,7 +24,7 @@ def test_split_answer_by_page_id():
 
 def _tool_env(tmp_path, monkeypatch, answers):
     md, _ = T._env(tmp_path, monkeypatch, [])
-    monkeypatch.setattr(agy_enrich, "_save_images", lambda src, nos, work, name: {n: work / f"{name}_p{n}.png" for n in nos})
+    monkeypatch.setattr(agy_enrich, "_save_images", lambda src, nos, work, name, at: {n: work / f"{name}_p{n}.png" for n in nos})
     asked = []
 
     def ask(q, model):
@@ -73,7 +73,7 @@ def test_saved_answer_is_reused_without_asking(tmp_path, monkeypatch):
 def test_long_prompt_is_split_in_half(tmp_path, monkeypatch):
     """질문이 Windows 명령줄 한계를 넘으면 WinError 206 — 묶음을 반으로 나눠 보낸다(2026-12-14 17건)."""
     monkeypatch.setattr(agy_enrich, "MAX_PROMPT", 20)
-    monkeypatch.setattr(agy_enrich, "_save_images", lambda src, nos, work, name: {n: n for n in nos})
+    monkeypatch.setattr(agy_enrich, "_save_images", lambda src, nos, work, name, at: {n: n for n in nos})
     monkeypatch.setattr(agy_enrich, "prompt", lambda imgs, nos, hints: "x" * 8 * len(nos))
     asked = []
 
@@ -279,27 +279,34 @@ def test_auto_model_uses_the_better_model_only_for_diagrams(tmp_path, monkeypatc
 def test_auto_model_asks_diagram_page_again_and_only_once(tmp_path, monkeypatch):
     better = _DIA.replace("수출 -> 수입", "수출 -> 수입 : 신고")
     md, used, ask = _models(tmp_path, monkeypatch, [_DIA, better])
-    assert used == [agy_enrich.LOW, agy_enrich.HIGH] and "│ 신고" in md.read_text(encoding="utf-8")
+    assert used == [agy_enrich.LOW, agy_enrich.HIGH] and "신고" in md.read_text(encoding="utf-8")
     agy_enrich.run_book(md, ask=ask)
     assert len(used) == 2
 
 
 def test_auto_model_keeps_first_answer_when_second_fails(tmp_path, monkeypatch):
     md, used, _ = _models(tmp_path, monkeypatch, [_DIA, "짧음"])
-    assert len(used) == 2 and "│ 수출 │" in md.read_text(encoding="utf-8")
+    assert len(used) == 2 and '["수출"]' in md.read_text(encoding="utf-8")
 
 
 def test_page_beyond_the_pdf_does_not_fail_the_book(tmp_path, monkeypatch):
     """원본 PDF 에서 쪽이 빠진 책(실물: 창조적전환 228쪽 / PDF 226쪽) — 그 쪽만 불합격, 나머지는 그대로 한다."""
     md, asked, ask = _tool_env(tmp_path, monkeypatch, [])
-    monkeypatch.setattr(agy_enrich.fe, "page_count", lambda pdf: 5)
+    monkeypatch.setattr(agy_enrich, "page_map", lambda src, total: {n: n for n in range(1, 6)})
     row = agy_enrich.run_book(md, ask=ask, work_root=tmp_path / "작업")
     assert asked == [] and "원본 PDF 에 없는 쪽" in row["불합격"][6]
 
 
+def test_book_with_unknown_removal_sends_nothing(tmp_path, monkeypatch):
+    md, asked, ask = _tool_env(tmp_path, monkeypatch, [])
+    monkeypatch.setattr(agy_enrich, "page_map", lambda src, total: None)
+    row = agy_enrich.run_book(md, ask=ask, work_root=tmp_path / "작업")
+    assert asked == [] and "기록이 없음" in row["불합격"][6]
+
+
 def test_long_follow_up_is_split_before_the_app_truncates_it(tmp_path, monkeypatch):
     """이어 보내는 질문은 약 49KB 에서 뒤가 잘린다 — 한글은 글자 수가 아니라 바이트로 재야 걸린다."""
-    monkeypatch.setattr(agy_enrich, "_save_images", lambda src, nos, work, name: {n: n for n in nos})
+    monkeypatch.setattr(agy_enrich, "_save_images", lambda src, nos, work, name, at: {n: n for n in nos})
     sizes = []
 
     def ask(q, model):
@@ -386,3 +393,58 @@ def test_launched_program_opens_no_console_window(control, monkeypatch, tmp_path
     out = real([sys.executable, "-c", outer], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True,
                creationflags=seen["creationflags"]).communicate(timeout=60)[0]
     assert out.strip() == "0"
+
+
+# ── 2026-12-20: PDF중복제거기로 쪽을 지운 책 ──
+
+def _removed(tmp_path, monkeypatch, now, *rows):
+    d = tmp_path / "_백업" / "원본_중복페이지제거전_20261214"
+    d.mkdir(parents=True)
+    head = "파일\t원본쪽수\t결과쪽수\t삭제한쪽(원본기준)\t간지로 지운 쪽"
+    (d / "중복페이지_제거기록.tsv").write_text("\n".join([head, *rows]), encoding="utf-8-sig")
+    monkeypatch.setattr(agy_enrich.fe, "page_count", lambda pdf: now)
+    return tmp_path / "책.pdf"
+
+
+def test_removed_pages_shift_the_pdf_page(tmp_path, monkeypatch):
+    """OCR 뒤 간지를 지운 책은 그 뒤 쪽이 한 쪽씩 밀린 그림을 보내 모두 불합격이었다(자주이기는제안서 437쪽 → 436쪽)."""
+    src = _removed(tmp_path, monkeypatch, 7, "책.pdf\t10\t8\t3,7\t3", "다른책.pdf\t10\t9\t1\t", "책.pdf\t8\t7\t1\t1")
+    at = agy_enrich.page_map(src, 10)
+    assert at == {2: 1, 4: 2, 5: 3, 6: 4, 8: 5, 9: 6, 10: 7}      # 3·7 을 지운 뒤 남은 첫 쪽(1)을 또 지움
+
+
+def test_untouched_pdf_keeps_page_numbers(tmp_path, monkeypatch):
+    assert agy_enrich.page_map(_removed(tmp_path, monkeypatch, 3), 3) == {1: 1, 2: 2, 3: 3}
+
+
+def test_unknown_removal_is_not_guessed(tmp_path, monkeypatch):
+    assert agy_enrich.page_map(_removed(tmp_path, monkeypatch, 8, "책.pdf\t9\t8\t2\t2"), 10) is None
+
+
+def test_page_map_matched_by_text_is_used_only_for_the_same_pdf(tmp_path, monkeypatch):
+    """제거 기록이 없는 책은 글자를 대조해 둔 쪽 맞춤을 쓴다 — 그 뒤 PDF 쪽수가 또 바뀌었으면 쓰지 않는다."""
+    src = _removed(tmp_path, monkeypatch, 3)
+    monkeypatch.setattr(agy_enrich, "RESULTS", tmp_path)
+    f = tmp_path / "_재처리" / "_표도식" / "_쪽맞춤" / "책.json"
+    f.parent.mkdir(parents=True)
+    f.write_text('{"total": 5, "now": 3, "at": {"1": 1, "4": 3}}', encoding="utf-8")
+    assert agy_enrich.page_map(src, 5) == {1: 1, 4: 3}
+    assert agy_enrich.page_map(src, 6) is None
+    f.write_text('{"total": 5, "now": 2, "at": {"1": 1}}', encoding="utf-8")
+    assert agy_enrich.page_map(src, 5) is None
+
+
+def test_shifted_page_is_sent_again_with_the_right_image(tmp_path, monkeypatch):
+    """밀린 그림으로 받아 둔 답·그림은 다시 쓰지 않는다."""
+    drawn, asked = [], []
+    monkeypatch.setattr(agy_enrich, "IMG_ROOT", tmp_path / "그림")
+    monkeypatch.setattr(agy_enrich.fe, "_render", lambda src, n: drawn.append(n) or T.Image.new("RGB", (4, 4)))
+
+    def ask(q, model):
+        asked.append(q)
+        return "=== p6 ===\n글\n"
+    work = tmp_path / "작업"
+    work.mkdir()
+    for at in ({6: 6}, {6: 5}, {6: 5}):
+        agy_enrich._send(work, "01", tmp_path / "책.pdf", [6], {6: "글"}, ask, "flash", at)
+    assert drawn == [6, 5] and len(asked) == 2

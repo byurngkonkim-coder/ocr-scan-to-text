@@ -132,3 +132,19 @@ def test_rebuild_with_checked_toc_retitles_old_ocr_headings():
     entries, body, note = remake_md.rebuild(old, toc)
     assert "# 감사의 삶" in body.split("\n") and "# 죄" in body.split("\n")
     assert "# 감사의삶" not in body
+
+
+def test_remake_of_an_enriched_book_keeps_its_tables(tmp_path, monkeypatch):
+    """보강한 책은 보강 전 글에서 다시 만든다 — 두 번 다시 만들어도 표가 그대로고 한 번만 있다(2026-12-20)."""
+    from core import figure_enrich as fe
+    res, _ = _env(tmp_path, monkeypatch)
+    md = res / "20261024_000000_책_저자.md"
+    md.write_text(_MD.replace("# 제1장 경영", "[p.5]\n# 제1장 경영", 1), encoding="utf-8")
+    table = "| 구분 | 수출 |\n| --- | --- |\n| 건수 | 10<br>20 |\n| 금액 | 30 |"
+    fe._write_cache(md, {"5": {"md": f"{_P1}\n\n{table}\n\n{_P2}"}})
+    assert fe.resplice(md, tmp_path / "백업")["done"] == [5]
+    for _ in range(2):
+        remake_md.remake(md)
+        out = md.read_text(encoding="utf-8")
+        assert out.count(table) == 1 and out.count("<!-- 표 p5-1 -->") == 1 and out.index(_P1) < out.index(table) < out.index(_P2)
+    assert fe._base_of(md, out) != out

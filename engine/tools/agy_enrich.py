@@ -36,7 +36,7 @@ from pathlib import Path
 ENGINE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ENGINE))
 
-from core import figure_enrich as fe  # noqa: E402
+from core import figure_enrich as fe, layout_detect  # noqa: E402
 
 ROOT = ENGINE.parent
 RESULTS = ROOT / "02_결과"
@@ -251,33 +251,57 @@ def ask_agy(prompt_file: Path, model: str, again: bool = True) -> str:
     raise RuntimeError(f"{WAIT_MIN}분 안에 답이 없음 [conversation: {conv}]")
 
 
-def _save_images(src: Path, nos: list[int], work: Path, name: str) -> dict[int, Path]:
+def page_map(src: Path, total: int) -> dict[int, int] | None:
+    """{OCR 때의 쪽 번호: 지금 PDF 의 쪽 번호} — OCR 뒤 PDF중복제거기로 간지·중복 쪽을 지운 책은 뒤 쪽이 앞으로 밀린다.
+    지운 쪽은 빠진다. 제거기가 남긴 기록으로 지금 쪽수까지 이어지지 않으면 None(짐작하지 않는다)."""
+    now = fe.page_count(src)
+    total = total or now
+    left = list(range(1, total + 1))
+    if total != now:
+        for tsv in sorted({*src.parent.glob("_백업/*/중복페이지_제거기록.tsv"),
+                           *(ROOT / "_백업").glob("*/중복페이지_제거기록.tsv")}, key=lambda p: p.parent.name):
+            with open(tsv, encoding="utf-8-sig", newline="") as f:
+                for r in csv.DictReader(f, delimiter="\t"):
+                    if r["파일"] == src.name and int(r["원본쪽수"]) == len(left) > now:
+                        gone = {int(n) for n in r["삭제한쪽(원본기준)"].split(",") if n}
+                        left = [n for i, n in enumerate(left, 1) if i not in gone]
+    if len(left) == now:
+        return {n: i for i, n in enumerate(left, 1)}
+    # 기록이 없는 책 — 쪽 글자를 대조해 확인해 둔 것이 있으면 쓴다(확인 못 한 쪽은 빠져 있다)
+    d = fe._read_json(RESULTS / "_재처리" / "_표도식" / "_쪽맞춤" / f"{src.stem}.json") or {}
+    return {int(n): i for n, i in d["at"].items()} if (d.get("total"), d.get("now")) == (total, now) else None
+
+
+def _save_images(src: Path, nos: list[int], work: Path, name: str, at: dict[int, int]) -> dict[int, Path]:
     """쪽 그림은 임시 폴더에 — 프로젝트 폴더 안의 그림은 에이전트가 열다 멈췄다(2026-12-13 두 번),
     임시 폴더 그림은 시범 20쪽 모두 열었다."""
     d = IMG_ROOT / work.name
     d.mkdir(parents=True, exist_ok=True)
     imgs = {}
     for n in nos:
-        p = d / f"{name}_p{n}.png"
+        m = at.get(n, n)
+        p = d / (f"{name}_p{n}.png" if m == n else f"{name}_p{n}_PDF{m}.png")
         if not p.exists():
-            fe._render(src, n).save(p)
+            fe._render(src, m).save(p)
         imgs[n] = p
     return imgs
 
 
-def _send(work: Path, name: str, src: Path, nos: list[int], hints: dict, ask, model: str) -> dict[int, str]:
-    """묶음 하나 — 답 파일이 있고 같은 쪽이면 다시 보내지 않는다."""
-    man, ans = work / f"{name}.json", work / f"{name}.md"
-    if not (ans.exists() and man.exists() and json.loads(man.read_text(encoding="utf-8")) == nos):
-        imgs = _save_images(src, nos, work, name)
+def _send(work: Path, name: str, src: Path, nos: list[int], hints: dict, ask, model: str,
+          at: dict[int, int] | None = None) -> dict[int, str]:
+    """묶음 하나 — 답 파일이 있고 같은 쪽(PDF 쪽 번호까지)이면 다시 보내지 않는다."""
+    man, ans, at = work / f"{name}.json", work / f"{name}.md", at or {}
+    key = nos if all(at.get(n, n) == n for n in nos) else [[n, at.get(n, n)] for n in nos]
+    if not (ans.exists() and man.exists() and json.loads(man.read_text(encoding="utf-8")) == key):
+        imgs = _save_images(src, nos, work, name, at)
         text = prompt(imgs, nos, hints)
         if len(nos) > 1 and (len(text) > MAX_PROMPT or len(text.encode()) > MAX_BYTES):   # 반으로 나눠 보낸다
             h = len(nos) // 2
-            return {**_send(work, f"{name}a", src, nos[:h], hints, ask, model),
-                    **_send(work, f"{name}b", src, nos[h:], hints, ask, model)}
+            return {**_send(work, f"{name}a", src, nos[:h], hints, ask, model, at),
+                    **_send(work, f"{name}b", src, nos[h:], hints, ask, model, at)}
         q = work / f"{name}_질문.md"
         q.write_text(text, encoding="utf-8")
-        man.write_text(json.dumps(nos), encoding="utf-8")
+        man.write_text(json.dumps(key), encoding="utf-8")
         ans.unlink(missing_ok=True)     # 옛 묶음의 답 — 새 쪽 목록과 짝지어 읽히지 않게
         gate()
         ans.write_text(ask(q, model), encoding="utf-8")
@@ -307,6 +331,10 @@ def run_book(md: Path, size: int = SIZE, model: str = "auto", ask=None, work_roo
         return row
     by = {p.page_num: p for p in pages}
     hints = {n: fe.hints_of(p) for n, p in by.items()}
+    if not dry_run and layout_detect.available() and (found := pdf or fe.find_pdf(md, meta)):
+        at = page_map(found, int(meta.get("total_pages") or 0))
+        if at:          # 표·도식이 실제로 있는 쪽만 보내려고 먼저 이 PC 에서 본다(무료, 쪽당 1~3초·한 번만)
+            layout_detect.scan(md, found, {n: at[n] for n, p in by.items() if n in at and not p.is_blank}, gate)
     _, send = fe.pages_to_send(md, pages)
     cache = fe._read_cache(md)
     work = (work_root or WORK) / md.stem
@@ -332,15 +360,18 @@ def run_book(md: Path, size: int = SIZE, model: str = "auto", ask=None, work_roo
         row["상태"] = "시험(보내지 않음)"
         return row
     if send or again:
-        last = fe.page_count(src)
-        for n in [n for n in send if n > last]:      # 원본 PDF 가 바뀐 책(중복 쪽 제거) — 한 쪽 때문에 책 전체가 실패했다
-            row["불합격"][n] = f"원본 PDF 에 없는 쪽(PDF {last}쪽)"
-        send, again = [n for n in send if n <= last], [n for n in again if n <= last]
+        at = page_map(src, int(meta.get("total_pages") or 0))
+        why = ("원본 PDF 쪽수가 OCR 때와 다르고 지운 쪽 기록이 없음" if at is None
+               else "원본 PDF 에 없는 쪽(간지·중복으로 지운 쪽)")
+        at = at or {}
+        for n in [n for n in send if n not in at]:    # 보내지 않는다 — 받아 둔 쪽은 아래에서 그대로 끼운다
+            row["불합격"][n] = why
+        send, again = [n for n in send if n in at], [n for n in again if n in at]
         work.mkdir(parents=True, exist_ok=True)
     seen = set()
 
     def take(name: str, nos: list[int], use: str) -> list[int]:
-        got, bad = _send(work, name, src, nos, hints, ask, use), []
+        got, bad = _send(work, name, src, nos, hints, ask, use, at), []
         for n in nos:
             why = fe.check(got[n], hints[n]) if n in got else "답에 이 쪽이 없음"
             if not why:

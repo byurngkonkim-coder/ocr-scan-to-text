@@ -26,6 +26,7 @@
   "cleanup_chunk_chars": 4000,
   "parallel_workers": 4,
   "batch_workers": 2,
+  "enrich_model": "auto",
   "remove_front_matter": false,
   "enable_margin_filter": false,
   "auto_margin": true,

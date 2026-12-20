@@ -2,6 +2,7 @@
 import re
 from pathlib import Path
 
+from core import object_place
 from core.figure_detector import TABLE_TOKEN_RE, table_token
 from core.types import FileResult, OutputFormat
 
@@ -211,7 +212,7 @@ def place_tables(text: str, pages) -> str:
 
     text = TABLE_TOKEN_RE.sub(sub, text)
     rest = [f"[표 {TABLE_TOKEN_RE.match(t).group(2)} (p.{TABLE_TOKEN_RE.match(t).group(1)})]\n{md}"
-            for t, md in tables.items() if t not in used]
+            for t, md in tables.items() if t not in used and not object_place.EMPTY_RE.search(md)]
     if rest:
         text = text.rstrip() + "\n\n" + "\n\n".join(rest)
     return _clean(text)

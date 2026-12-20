@@ -28,7 +28,7 @@ from core import rapidocr_engine, char_normalizer, postprocessor, writer
 # 기존 호출부 호환을 위해 claude_vision 이름으로 import 한다.
 from core import vision as claude_vision
 from core import spellcheck, figure_detector, llm_corrector, user_typos, reclean, typo_suspects, review_log
-from core import remake_md, page_store, figure_enrich
+from core import remake_md, page_store, figure_enrich, layout_detect, object_place
 from core import config, usage_tracker, blank_detector, storage_manager
 from core import text_cleaner
 from core import pdf_text_layer
@@ -619,6 +619,7 @@ def _structured_texts(text: str | None, crep: dict | None, out_fmt: OutputFormat
         txt = toc_headings.to_text(text.strip(), entries) + "\n"
     else:
         md = txt = text
+    txt = object_place.drop_empty(txt)
     if info:
         head = _doc_header({**info, "front": (text or "")[:5000]}, note)
         md = "\n".join([f"> **문서 정보** — {head[0]}"] + [f"> - {l}" for l in head[1:]]) + "\n\n" + md
@@ -1147,6 +1148,8 @@ def _process_page(image, page_num: int, lang: str,
                        for r in det.regions if r.kind == "table" and r.table_md]
             ocr_image = det.masked_image or image
             logs.append(f"  p.{page_num} 감지 영역: {len(det.regions)}개")
+        ids, got = _object_ids(image, page_num, logs)      # 표·도식 자리에 빈 식별자 — 보강이 그 자리만 채운다
+        placeholders, anchors = placeholders + ids, anchors + got
 
     # 이미지 품질 진단만으로는 Vision 에 보내지 않는다 — RapidOCR 을 먼저 돌리고 신뢰도로 판단한다.
     # 실측(2026-10-15, B2B영업전략 301쪽): 품질불량 진단 35쪽 중 34쪽을 RapidOCR 이 원문과
@@ -1208,6 +1211,19 @@ def _process_page(image, page_num: int, lang: str,
 
     logs.append(f"  p.{page_num}: {LOCAL_OCR_NAME} 신뢰도 {ocr_result.confidence:.1f}%")
     return _finalize(ocr_result, page_num, placeholders, llm_correct, llm_budget, correct=correct), logs
+
+
+def _object_ids(image, page_num: int, logs: list[str]) -> tuple[list[str], list[tuple[float, str]]]:
+    """배치 감지로 찾은 표·도식 → (자리표시, 본문에 끼울 표지). 표 자리 표지의 길을 그대로 쓰고 번호만 100 을 더한다."""
+    if not layout_detect.available():
+        return [], []
+    try:
+        found = layout_detect.objects(image)
+    except Exception as e:      # 식별자를 못 남겨도 글자 읽기는 계속한다(보강은 위아래 글로 자리를 찾는다)
+        logs.append(f"  p.{page_num}: ⚠ 표·도식 자리 감지 실패 — {type(e).__name__}: {e}")
+        return [], []
+    return ([f"[표 {100 + k}]\n{object_place.empty(f'{o['kind']} p{page_num}-{k}')}" for k, o in enumerate(found, 1)],
+            [(o["box"][1], figure_detector.table_token(page_num, 100 + k)) for k, o in enumerate(found, 1)])
 
 
 def _finalize(ocr_result, page_num: int, placeholders: list[str],
@@ -2610,7 +2626,7 @@ def build_ui() -> gr.Blocks:
                                     batch_clear_btn = gr.Button("끝난 항목 지우기", size="sm")
                                 gr.HTML(_step_head(4, "표·도식 보강 — Antigravity(구독)",
                                         "처리가 끝난 결과에서 표·도식이 있는 쪽만 켜 둔 Antigravity 앱으로 다시 받아, 표는 칸 구조대로·"
-                                        "도식은 글자 상자 그림(┌─┐ ├──▶)으로 바꿔 넣습니다. 그 쪽의 그림 전체(본문 포함)가 구글로 전송됩니다"
+                                        "도식은 Mermaid 흐름도로 제자리에 넣습니다(본문 글은 그대로). 그 쪽의 그림 전체(본문 포함)가 구글로 전송됩니다"
                                         "(따로 내는 요금 없음, 구독 한도 안). 화면을 닫아도 계속 돌고, 이상한 응답은 넣지 않습니다."))
                                 gr.HTML("<b>대상 폴더</b> — 보강할 결과(.md)가 있는 곳")
                                 with gr.Row():

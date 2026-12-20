@@ -43,6 +43,8 @@ _DEFAULTS: dict = {
     "parallel_workers": 4,                # 한 파일 안에서 동시에 보내는 정제 구간·Vision 쪽 수(1=차례대로)
     "batch_workers": 2,                   # ② 일괄 처리에서 동시에 처리하는 파일 수(1=한 건씩)
     "enrich_model": "auto",               # 표·도식 보강 모델 — tools/agy_enrich.MODELS
+    "layout_model": "~/.mineru/models/MinerU-4_models_onnx/Layout/PP-DocLayoutV2/inference.onnx",
+                                          # 표·도식 감지 모델(core.layout_detect) — 없으면 감지 없이 예전 방식
     "remove_front_matter": False,         # 표제지·판권·차례 등 앞뒤 부속물까지 제거(기본 보존)
     # ── 여백 마진 제거 필터 ──────────────────────────────────────────────────
     "enable_margin_filter": False,        # 머리글·바닥글·쪽번호 영역 물리 필터 활성화 여부

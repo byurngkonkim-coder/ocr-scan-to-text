@@ -154,15 +154,17 @@ def remake(path: Path, backup_dir: Path | None = None) -> dict:
     if _unrefined(text):
         row["status"] = "건너뜀 — 정제 안 한 결과(쪽 단위 서식)"
         return row
+    from core import figure_enrich
+    if src == md_path:      # 보강한 책은 보강 전 글에서 — 표·도식이 든 글을 다시 다듬으면 표가 흐트러진다
+        text = figure_enrich._base_of(md_path, text)
     entries, body, note = rebuild(text)
     raw = _raw_copy(path)
     pages, name, total = read_raw_pages(raw) if raw else (None, "", None)
     info = {"name": name or _STAMP_RE.sub("", path.stem), "pages": total}
     txt, md = ocr_gradio._structured_texts(body, {"toc_entries": entries, "toc_note": note}, OutputFormat.TXT,
                                            row["logs"], pages, info)
-    # 표·도식 보강을 받아 둔 책은 보관분을 다시 끼운다 — 위에서 본문을 다시 다듬으며 표·도식 줄이 흐트러진다
-    from core import figure_enrich
-    md, rep = figure_enrich.apply_cached(md, md_path)
+    base = md
+    md, rep = figure_enrich.apply_cached(md, md_path)        # 받아 둔 표·도식을 다시 끼운다
     if rep["done"]:
         row["logs"].append(f"표·도식 보강 보관분 {len(rep['done'])}쪽 다시 끼움")
     backup_dir = backup_dir or BACKUP_ROOT / f"재변환_{time.strftime('%Y%m%d_%H%M%S')}"
@@ -171,6 +173,8 @@ def remake(path: Path, backup_dir: Path | None = None) -> dict:
         if p.exists():
             shutil.copy2(p, backup_dir / p.name)
     _replace(md_path, md)
+    if rep["done"]:
+        figure_enrich.save_base(md_path, base, md)
     if txt_path.exists():
         _replace(txt_path, txt)
     ocr_gradio._save_notebooklm_parts(md_path, md, row["logs"])

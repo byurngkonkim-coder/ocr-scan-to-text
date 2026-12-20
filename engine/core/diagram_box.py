@@ -10,6 +10,10 @@ import unicodedata
 
 _MAX = 44           # 상자 안 한 줄의 폭(한글 22자) — 넘으면 줄을 바꾼다
 _SEEN = " (같은 상자)"     # 다른 자리에 그려진 상자를 가리킨다
+_PAGE = 800         # Mermaid 를 위아래로 그린 폭(px 어림)이 이보다 넓으면 옆으로 그린 폭과 견준다
+_BLANK_RE = re.compile(r"\(?(?:빈 ?상자|점\))")
+_AXIS_RE = re.compile(r"사분면|벤 ?다이어그램|[XYxy] ?축|가로축|세로축")
+_HIGH_LOW = [re.compile(rf"(?<![가-힣A-Za-z])(?:{w})(?![가-힣A-Za-z])") for w in ("높음|높다|고|High|HIGH", "낮음|낮다|저|Low|LOW")]
 _WIDE = 100         # 그림 아래에 남기는 줄의 폭
 
 
@@ -37,6 +41,36 @@ def _key(s: str) -> str:
     return "".join(c for c in s if c.isalnum()).lower() or s.strip()
 
 
+def _ends(line: str) -> list[str]:
+    """화살표로 나눈 상자 이름 — 괄호 속 화살표('인보이스 (수출자 -> 수입자 청구)')는 이름의 일부다."""
+    out, cur, deep = [], "", 0
+    for t in re.split(r"(->|→|[()])", line):
+        deep = max(0, deep + (t == "(") - (t == ")"))
+        if t in ("->", "→") and not deep:
+            out.append(cur.strip())
+            cur = ""
+        else:
+            cur += t
+    if deep:          # 괄호가 닫히지 않은 줄
+        return [e.strip() for e in re.split(r"->|→", line)]
+    return out + [cur.strip()]
+
+
+def is_flow(body: list[str], links: list[str]) -> bool:
+    """상자와 화살표만으로 뜻이 남는 그림인가 — 아니면 Mermaid 대신 받은 글자 도식을 둔다(2026-12-20 원본 대조).
+    같은 연결이 되풀이되면 이름만 같은 다른 상자라 합치면 뜻이 바뀌고(의사결정나무·조직도), 높낮이 축이 있는 그림
+    (사분면·포지셔닝)은 자리가 뜻이며, 글자 없는 상자가 많으면(빈 상자·점) 남는 내용이 없다."""
+    links = [l for l in links if l.strip()]
+    same = [tuple(_key(x) for x in _ends(l)) for l in links]
+    if len(set(same)) < len(same):
+        return False
+    boxes = {x for l in links for x in _ends(l)}
+    if 3 * sum(not any(c.isalnum() for c in b) or bool(_BLANK_RE.match(b)) for b in boxes) >= len(boxes):
+        return False
+    text, linked = "\n".join(body), "\n".join(links)
+    return not (_AXIS_RE.search(text) or all(any(m not in linked for m in r.findall(text)) for r in _HIGH_LOW))
+
+
 def parse(lines: list[str]) -> list[list] | None:
     """[연결] 줄들 → [출발, 도착, 선 글자, 양방향]. 연결로 읽히지 않는 줄이 있으면 None(그림으로 바꾸지 않는다)."""
     edges: dict[tuple, list] = {}
@@ -44,7 +78,7 @@ def parse(lines: list[str]) -> list[list] | None:
         line = re.sub(r'^\s*(?:[-*•]\s+)?`?|`?\s*$', "", line)
         if not line:
             continue
-        ends = [e.strip() for e in re.split(r'\s*(?:->|→)\s*', line)]
+        ends = _ends(line)
         m = re.match(r'^(.+?)\s+:\s+(.+)$', ends[-1])
         label = m.group(2) if m else ""
         if m:
@@ -150,6 +184,45 @@ def draw(edges: list[list]) -> list[str]:
                 break
             node = kid
     return lines
+
+
+def mermaid(edges: list[list]) -> list[str]:
+    """Mermaid 흐름도(2026-12-20 사용자 요청) — VS Code·Obsidian·위키 포털이 그림으로 보여 준다.
+    위아래(TD)로 그려 넓으면 옆(LR)으로 그린 폭과 견줘 좁은 쪽을 쓴다 — 위아래로만 그리면 폭이 4,000px 까지 벌어졌다."""
+    def esc(s: str) -> str:
+        for a, b in (("#", "#35;"), ('"', "#quot;"), ("<", "#lt;"), (">", "#gt;"), ("`", "#96;")):
+            s = s.replace(a, b)
+        return " ".join(s.split())
+
+    ids: dict[str, str] = {}
+
+    def node(name: str) -> str:
+        k = _key(name)
+        if k in ids:
+            return ids[k]
+        ids[k] = f"n{len(ids) + 1}"
+        return f'{ids[k]}["{esc(name)}"]'
+
+    # 출발 상자부터 몇 걸음 떨어졌는지로 층을 나눠, 한 층에 상자가 많으면 옆으로 그린다
+    into = {_key(b) for _, b, _, _ in edges}
+    level = {_key(a): 0 for a, _, _, _ in edges if _key(a) not in into} or {_key(edges[0][0]): 0}
+    for _ in edges:
+        for a, b, _, _ in edges:
+            if _key(a) in level:
+                level.setdefault(_key(b), level[_key(a)] + 1)
+    # 상자 폭은 글자 한 칸 8px + 여백(200px 에서 줄이 바뀐다), 상자 사이 50px
+    rows: dict[int, dict[str, int]] = {}
+    for a, b, _, _ in edges:
+        for n in (a, b):
+            rows.setdefault(level.get(_key(n), 0), {})[_key(n)] = min(200, 8 * _width(n)) + 110
+    tags = max(min(200, 8 * _width(label)) for _, _, label, _ in edges)
+    down = max(sum(r.values()) for r in rows.values())
+    side = sum(max(r.values()) + tags for r in rows.values()) - tags
+    out = ["flowchart " + ("LR" if _PAGE < down > side else "TD")]
+    for a, b, label, both in edges:
+        a = node(a)
+        out.append(f"  {a} {'<-->' if both else '-->'}" + (f'|"{esc(label)}"|' if label else "") + f" {node(b)}")
+    return out
 
 
 def leftover(body: list[str], edges: list[list]) -> list[str]:

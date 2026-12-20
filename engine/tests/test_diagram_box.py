@@ -58,3 +58,30 @@ def test_unreadable_edges_are_not_drawn():
 def test_text_outside_the_edges_is_kept():
     edges = d.parse(["비전 -> 재무"])
     assert d.leftover(["비전 → 재무", "", "재무", "• 목표값", "• 담당자"], edges) == ["• 목표값", "• 담당자"]
+
+
+def test_mermaid_escapes_text_and_turns_sideways_when_wide():
+    edges = d.parse(['A "가" -> B<1> : 50% #1', "B<1> -> A \"가\""])
+    assert d.mermaid(edges) == [
+        "flowchart TD", '  n1["A #quot;가#quot;"] <-->|"50% #35;1"| n2["B#lt;1#gt;"]']
+    assert d.mermaid(d.parse([f"중심 -> 가지{i}" for i in range(6)]))[0] == "flowchart LR"
+
+
+def test_arrow_inside_parentheses_is_part_of_the_name():
+    assert d.parse(["인보이스 (수출자 -> 수입자 청구) -> 비용분기점"]) == [["인보이스 (수출자 -> 수입자 청구)", "비용분기점", "", False]]
+    assert len(d.parse(["가 (열린 괄호 -> 나"])) == 1
+
+
+def test_only_real_flows_become_mermaid():
+    flow = ["제조원가 -> 경쟁 동향 : 높다", "제조원가 -> × : 낮다", "경쟁 동향 -> 시장 전략", "시장 전략 -> 공장"]
+    assert d.is_flow(["제조원가  높다  낮다"], flow)                                     # 선 위 글자는 축이 아니다
+    assert d.is_flow(["고객 → 저축"], ["고객 -> 저축", "저축 -> 고객"])
+    assert not d.is_flow([], ["의사결정 -> 0 : Not Go", "시장 -> 의사결정", "의사결정 -> 0 : Not Go"])   # 이름만 같은 상자
+    assert not d.is_flow(["시장성장률", "고", "저"], ["A -> B"])
+    assert not d.is_flow(["영향도(세로축)"], ["가 -> 나"])
+    assert not d.is_flow([], ["○ -> ?"]) and not d.is_flow([], ["과제 -> (빈 상자 1)"])
+
+
+def test_mermaid_stays_vertical_when_deeper_than_wide():
+    chain = [f"단계{i} -> 단계{i + 1}" for i in range(8)]
+    assert d.mermaid(d.parse(chain + [f"단계0 -> 가지{i}" for i in range(5)]))[0] == "flowchart TD"
