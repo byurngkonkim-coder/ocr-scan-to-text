@@ -27,6 +27,7 @@
   "parallel_workers": 4,
   "batch_workers": 2,
   "enrich_model": "auto",
+  "layout_model": "~/.mineru/models/MinerU-4_models_onnx/Layout/PP-DocLayoutV2/inference.onnx",
   "remove_front_matter": false,
   "enable_margin_filter": false,
   "auto_margin": true,

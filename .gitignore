@@ -62,3 +62,6 @@ engine/poppler/
 # 표·도식 보강 정답 세트(책 쪽 그림·본문 글자 — 저작물이라 공개 저장소에 올리지 않는다)와 회귀 점검 출력
 engine/tests/data/figure_enrich/
 engine/tests/output/figure_enrich/
+
+# MinerU 실행 잠금 파일(실행 중 자동 생성)
+.mineru-service.lock
