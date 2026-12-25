@@ -149,6 +149,8 @@ def reprocess_unprocessed_books(
     from core import remake_md, storage_manager
 
     res_dir = results_dir or paths.RESULTS_DIR
+    if res_dir.resolve() != paths.RESULTS_DIR.resolve():     # reprocess_book 이 02_결과 만 읽고 쓴다
+        raise ValueError(f"목차 구조화는 02_결과 폴더에서만 할 수 있습니다(고른 폴더: {res_dir})")
     out_dir = res_dir / "_재처리"
     info_dir = out_dir / "_책정보"
     base_file = out_dir / "_점검기준.json"

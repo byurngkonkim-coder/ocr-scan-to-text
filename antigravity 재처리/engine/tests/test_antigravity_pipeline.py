@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 import sys
 
+import pytest
+
 SUITE_ENGINE_DIR = Path(__file__).resolve().parent.parent
 if str(SUITE_ENGINE_DIR) not in sys.path:
     sys.path.insert(0, str(SUITE_ENGINE_DIR))
@@ -15,6 +17,8 @@ from modules import (
     p03_spacing_corrector,
     p04_noise_cleaner,
     p05_paragraph_formatter,
+    p06_quality_guard,
+    paths,
     pipeline_runner,
 )
 
@@ -161,3 +165,91 @@ def test_pipeline_keeps_line_endings(tmp_path: Path):
     assert b"\r\n" in out and out.count(b"\n") == out.count(b"\r\n"), "CRLF 파일에 LF 만 남은 줄이 생겼다"
     assert b"\r" not in lf.read_bytes(), "LF 파일에 CR 이 생겼다"
     assert "무릎을 꿇고" in out.decode("utf-8")
+
+
+def _folder(tmp_path: Path, name: str, text: str) -> Path:
+    d = tmp_path / name
+    d.mkdir()
+    (d / "책.txt").write_text(text, encoding="utf-8")
+    return d
+
+
+def test_quality_failure_twice_keeps_original(tmp_path: Path, monkeypatch):
+    """줄 위치 보존 모드로 다시 만든 글도 불합격이면 원본을 그대로 둔다 — 재검증 없이 저장하고 있었다(2026-12-25)."""
+    monkeypatch.setattr(paths, "BACKUP_ROOT", tmp_path / "_백업")
+    monkeypatch.setattr(p06_quality_guard, "verify_md_quality", lambda *a: (False, "본문 분량 3% 초과 감소"))
+    d = tmp_path / "대상"
+    d.mkdir()
+    md = d / "책.md"
+    md.write_text("그는 무릎을 끓고 말했다.\n", encoding="utf-8")
+    res = pipeline_runner.run_pipeline(pipeline_runner.PipelineOptions(target_dir=d))
+    assert md.read_text(encoding="utf-8") == "그는 무릎을 끓고 말했다.\n"
+    assert (res["rejected_files"], res["modified_files"], res["total_edits"]) == (1, 0, 0)
+    assert "불합격" in Path(res["report_path"]).read_text(encoding="utf-8")
+
+
+def test_quality_fallback_that_passes_is_saved(tmp_path: Path, monkeypatch):
+    """첫 결과만 불합격이고 줄 위치 보존 모드가 합격이면 예전처럼 저장한다."""
+    monkeypatch.setattr(paths, "BACKUP_ROOT", tmp_path / "_백업")
+    verdicts = iter([(False, "제목 순서 어긋남"), (True, "정상")])
+    monkeypatch.setattr(p06_quality_guard, "verify_md_quality", lambda *a: next(verdicts))
+    d = tmp_path / "대상"
+    d.mkdir()
+    (d / "책.md").write_text("그는 무릎을 끓고 말했다.\n", encoding="utf-8")
+    res = pipeline_runner.run_pipeline(pipeline_runner.PipelineOptions(target_dir=d))
+    assert "꿇고" in (d / "책.md").read_text(encoding="utf-8")
+    assert (res["line_preserved_files"], res["rejected_files"], res["modified_files"]) == (1, 0, 1)
+
+
+def test_restore_uses_only_backup_of_same_folder(tmp_path: Path, monkeypatch):
+    """복원은 고른 폴더의 백업에서만 한다 — 가장 최근 백업이면 남의 폴더 것도 덮어썼다(2026-12-25)."""
+    monkeypatch.setattr(paths, "BACKUP_ROOT", tmp_path / "_백업")
+    a = _folder(tmp_path, "가", "가 폴더 원본\n")
+    b = _folder(tmp_path, "나", "나 폴더 글\n")
+    bdir = p06_quality_guard.create_backup_dir(target_dir=a)
+    p06_quality_guard.backup_file(a / "책.txt", bdir, a)
+    (a / "책.txt").write_text("고친 글\n", encoding="utf-8")
+
+    assert p06_quality_guard.restore_latest_backup(b)[0] == 0
+    assert (b / "책.txt").read_text(encoding="utf-8") == "나 폴더 글\n"
+    assert p06_quality_guard.restore_latest_backup(a)[0] == 1
+    assert (a / "책.txt").read_text(encoding="utf-8") == "가 폴더 원본\n"
+    assert [p.name for p in a.iterdir()] == ["책.txt"], "백업의 기록 파일이 대상 폴더로 따라왔다"
+
+
+def test_restore_skips_empty_backup(tmp_path: Path, monkeypatch):
+    """바뀐 것이 없던 실행이 남긴 빈 백업 때문에 그 앞 백업을 못 되돌렸다(2026-12-25)."""
+    root = tmp_path / "_백업"
+    monkeypatch.setattr(paths, "BACKUP_ROOT", root)
+    d = _folder(tmp_path, "대상", "원본\n")
+    old = p06_quality_guard.create_backup_dir(target_dir=d)
+    p06_quality_guard.backup_file(d / "책.txt", old, d)
+    old.rename(root / "antigravity_재처리_백업_20200101_000000")
+    p06_quality_guard.create_backup_dir(target_dir=d)
+    (d / "책.txt").write_text("고친 글\n", encoding="utf-8")
+    assert p06_quality_guard.restore_latest_backup(d)[0] == 1
+    assert (d / "책.txt").read_text(encoding="utf-8") == "원본\n"
+
+
+def test_restore_old_backup_without_record_only_to_default_folder(tmp_path: Path, monkeypatch):
+    """대상 기록이 없는 예전 백업은 기본 폴더(_재처리)에만 되돌린다."""
+    root = tmp_path / "_백업"
+    monkeypatch.setattr(paths, "BACKUP_ROOT", root)
+    d = _folder(tmp_path, "기본", "고친 글\n")
+    other = _folder(tmp_path, "다른", "다른 글\n")
+    monkeypatch.setattr(paths, "DEFAULT_TARGET_DIR", d)
+    old = root / "재처리_편집전_20200101_000000"
+    old.mkdir(parents=True)
+    (old / "책.txt").write_text("원본\n", encoding="utf-8")
+    assert p06_quality_guard.restore_latest_backup(other)[0] == 0
+    assert p06_quality_guard.restore_latest_backup(d)[0] == 1
+    assert (d / "책.txt").read_text(encoding="utf-8") == "원본\n"
+
+
+def test_structure_refuses_folder_outside_results(tmp_path: Path):
+    """구조화는 02_결과 만 다룬다 — 다른 폴더면 아무것도 만들기 전에 까닭을 알린다
+    (_재처리/_책정보 를 만든 뒤 FileNotFoundError 로 죽었다, 2026-12-25)."""
+    (tmp_path / "20990101_000000_책_저자.md").write_text("본문\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="02_결과"):
+        p01_structure_reprocess.reprocess_unprocessed_books(tmp_path)
+    assert not (tmp_path / "_재처리").exists()

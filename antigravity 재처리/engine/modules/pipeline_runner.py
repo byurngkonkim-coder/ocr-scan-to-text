@@ -127,12 +127,13 @@ def run_pipeline(
         )
 
     files = collect_target_files(opts)
-    backup_dir = p06_quality_guard.create_backup_dir() if (opts.backup_enabled and files) else None
+    backup_dir = p06_quality_guard.create_backup_dir(target_dir=target_dir) if (opts.backup_enabled and files) else None
 
     total_counts = {"p02_spelling": 0, "p03_spacing": 0, "p04_noise": 0, "p05_paragraph": 0}
     modified_files = 0
     unchanged_files = 0
     line_preserved_files = 0
+    rejected_files = 0
 
     for idx, fpath in enumerate(files, 1):
         if stop_check and stop_check():
@@ -154,6 +155,12 @@ def run_pipeline(
                     orig_text, is_md=is_md, opts=opts, allow_line_changes=False
                 )
                 line_preserved_files += 1
+                ok, reason = p06_quality_guard.verify_md_quality(stem, orig_text, new_text)
+                if not ok:      # 다시 만든 글도 불합격 — 원본을 그대로 둔다
+                    rejected_files += 1
+                    if progress_cb:
+                        progress_cb(idx, len(files), fpath.name, f"품질 검증 불합격 — 원본 유지({reason})")
+                    continue
 
         for k, v in file_counts.items():
             total_counts[k] += v
@@ -180,6 +187,7 @@ def run_pipeline(
         "modified_files": modified_files,
         "unchanged_files": unchanged_files,
         "line_preserved_files": line_preserved_files,
+        "rejected_files": rejected_files,
         "total_edits": sum(total_counts.values()),
         "counts": total_counts,
         "elapsed_sec": elapsed,

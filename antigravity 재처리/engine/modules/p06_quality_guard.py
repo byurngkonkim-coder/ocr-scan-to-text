@@ -10,17 +10,32 @@
 from __future__ import annotations
 
 import datetime
+import json
 import shutil
 from pathlib import Path
 
 from modules import paths
 
 
-def create_backup_dir(prefix: str = "antigravity_재처리_백업") -> Path:
+_TARGET_RECORD = "_대상폴더.json"   # 백업이 어느 폴더의 것인지 — 복원할 때 다른 폴더에 덮어쓰지 않게
+
+
+def create_backup_dir(prefix: str = "antigravity_재처리_백업", target_dir: Path | None = None) -> Path:
     ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     bdir = paths.BACKUP_ROOT / f"{prefix}_{ts}"
     bdir.mkdir(parents=True, exist_ok=True)
+    if target_dir is not None:
+        record = json.dumps({"target_dir": str(Path(target_dir).resolve())}, ensure_ascii=False)
+        paths.write_text_safe(bdir / _TARGET_RECORD, record)
     return bdir
+
+
+def _backup_target(backup_dir: Path) -> Path:
+    """백업의 원래 폴더. 기록이 없는 예전 백업은 기본 폴더(_재처리)의 것으로 본다."""
+    record = backup_dir / _TARGET_RECORD
+    if not record.is_file():
+        return paths.DEFAULT_TARGET_DIR.resolve()
+    return Path(json.loads(paths.read_text_safe(record))["target_dir"])
 
 
 def backup_file(src: Path, backup_dir: Path, base_folder: Path) -> Path:
@@ -85,6 +100,7 @@ def write_summary_report(summary: dict) -> Path:
         f"| 편집 반영(수정됨) | {summary.get('modified_files', 0)}개 |",
         f"| 변경 없음(원문 양호) | {summary.get('unchanged_files', 0)}개 |",
         f"| 줄 위치 보존 모드 전환 | {summary.get('line_preserved_files', 0)}개 |",
+        f"| 품질 검증 불합격(원본 유지) | {summary.get('rejected_files', 0)}개 |",
         f"| 총 교정·편집 건수 | {summary.get('total_edits', 0):,}건 |",
         f"| 소요 시간 | {summary.get('elapsed_sec', 0.0):.1f}초 |",
         "",
@@ -103,20 +119,16 @@ def write_summary_report(summary: dict) -> Path:
 
 
 def restore_latest_backup(target_dir: Path) -> tuple[int, str]:
-    """가장 최근의 백업 폴더에서 대상 폴더로 파일을 복원한다."""
-    backups = sorted(paths.BACKUP_ROOT.glob("antigravity_재처리_백업_*"))
-    if not backups:
-        backups = sorted(paths.BACKUP_ROOT.glob("재처리_편집전_*"))
-    if not backups:
-        return 0, "복원할 백업 폴더를 찾지 못했습니다."
-
-    latest = backups[-1]
-    restored = 0
-    for bfile in latest.rglob("*"):
-        if bfile.is_file() and bfile.suffix.lower() in (".md", ".txt"):
-            rel = bfile.relative_to(latest)
-            dst = target_dir / rel
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(bfile, dst)
-            restored += 1
-    return restored, str(latest)
+    """대상 폴더의 가장 최근 백업에서 파일을 복원한다. 다른 폴더의 백업과 빈 백업(바뀐 것이 없던 실행)은 건너뛴다."""
+    target = Path(target_dir).resolve()
+    for pattern in ("antigravity_재처리_백업_*", "재처리_편집전_*"):
+        for backup in sorted(paths.BACKUP_ROOT.glob(pattern), reverse=True):
+            files = [f for f in backup.rglob("*") if f.is_file() and f.suffix.lower() in (".md", ".txt")]
+            if not files or _backup_target(backup) != target:
+                continue
+            for bfile in files:
+                dst = target_dir / bfile.relative_to(backup)
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(bfile, dst)
+            return len(files), str(backup)
+    return 0, "이 폴더의 백업을 찾지 못했습니다."
