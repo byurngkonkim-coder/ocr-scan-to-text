@@ -621,7 +621,7 @@ def main(argv=None):
     print(f"합계 — 책 {len(rows)}권 · 보낼 {sum(r['보낼'] for r in rows)}쪽 · 묶음 {sum(r['묶음'] for r in rows)} · "
           f"합격 {sum(r['합격'] for r in rows)} · 보고 {out}")
     bad = sum(len(r["불합격"]) for r in rows)
-    return 2 if bad else 0
+    return 2 if bad or any(r["상태"].startswith("실패") for r in rows) else 0
 
 
 if __name__ == "__main__":

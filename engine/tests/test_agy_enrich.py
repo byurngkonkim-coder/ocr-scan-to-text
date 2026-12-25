@@ -448,3 +448,14 @@ def test_shifted_page_is_sent_again_with_the_right_image(tmp_path, monkeypatch):
     for at in ({6: 6}, {6: 5}, {6: 5}):
         agy_enrich._send(work, "01", tmp_path / "책.pdf", [6], {6: "글"}, ask, "flash", at)
     assert drawn == [6, 5] and len(asked) == 2
+
+
+def test_failed_book_is_not_reported_as_success(tmp_path, monkeypatch):
+    """책이 통째로 실패하면 종료 코드로 알린다 — 불합격 쪽이 0이라 성공(0)으로 끝났다(2026-12-25)."""
+    monkeypatch.setattr(agy_enrich, "ROOT", tmp_path)
+    monkeypatch.setattr(agy_enrich, "set_cache", lambda mds: None)
+
+    def boom(*a, **k):
+        raise RuntimeError("앱이 꺼져 있음")
+    monkeypatch.setattr(agy_enrich, "run_book", boom)
+    assert agy_enrich.main([str(tmp_path / "책.md"), "--retries", "1"]) == 2
