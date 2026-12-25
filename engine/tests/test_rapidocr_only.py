@@ -48,10 +48,13 @@ def test_blank_check_counts_with_rapidocr(monkeypatch):
 
 
 def test_no_tesseract_left_in_engine_code():
+    # 우리 코드만 본다 — engine/python(USB용 내장 배포판)의 외부 패키지 1만 6천 개까지 읽어 7분이 걸렸다(2026-12-25)
+    from test_source_hygiene import _sources
     engine = Path(__file__).resolve().parents[1]
-    hits = [str(p.relative_to(engine)) for p in engine.rglob("*.py")
-            if "venv" not in p.parts and "tests" not in p.parts
-            and "pytesseract" in p.read_text(encoding="utf-8", errors="ignore")]
+    ours = [p for p in _sources() if "tests" not in p.relative_to(engine).parts]
+    assert engine / "ocr_gradio.py" in ours and engine / "core" / "rapidocr_engine.py" in ours
+    hits = [str(p.relative_to(engine)) for p in ours
+            if "pytesseract" in p.read_text(encoding="utf-8", errors="ignore")]
     assert hits == []
     assert not (engine / "core" / "tesseract_engine.py").exists()
     assert not hasattr(OCREngine, "TESSERACT")

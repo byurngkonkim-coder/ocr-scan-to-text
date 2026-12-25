@@ -357,9 +357,14 @@ class TestStorageManagerIntegration:
         sm = self._patch_storage(tmp_path, monkeypatch)
         f = tmp_path / "r.txt"
         f.write_text("x", encoding="utf-8")
-        for i in range(sm.MAX_HISTORY + 10):
+        # 상한 바로 아래까지는 한 번에 채운다 — 한 건씩 510번 쓰면 이력 파일을 매번 다시 써 3분이 걸렸다(2026-12-25)
+        sm._save_history([{"id": f"old{i}", "original_name": f"old{i}.pdf"} for i in range(sm.MAX_HISTORY - 2)])
+        for i in range(12):
             sm.record(f"f{i}.pdf", f, None, 1, 1, 0, 0, "test", 100)
-        assert len(sm.load_history()) == sm.MAX_HISTORY
+        names = [e["original_name"] for e in sm.load_history()]
+        assert len(names) == sm.MAX_HISTORY
+        assert names[:12] == [f"f{i}.pdf" for i in reversed(range(12))]      # 새 기록이 앞, 오래된 것부터 빠진다
+        assert names[-1] == f"old{sm.MAX_HISTORY - 13}.pdf"
 
 
 # ══════════════════════════════════════════════════════════════════════════════
