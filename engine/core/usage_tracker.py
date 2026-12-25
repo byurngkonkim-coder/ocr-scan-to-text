@@ -7,18 +7,18 @@ from pathlib import Path
 
 # ── 모델별 가격 (USD / 1M 토큰) ────────────────────────────────────────────
 _PRICING: dict[str, dict[str, float]] = {
-    "claude-haiku-4-5-20251001": {"input": 0.80, "output": 4.00},
-    "claude-haiku-4-5":          {"input": 0.80, "output": 4.00},
-    "claude-haiku":              {"input": 0.80, "output": 4.00},
+    "claude-haiku-4-5-20251001": {"input": 1.00, "output": 5.00},
+    "claude-haiku-4-5":          {"input": 1.00, "output": 5.00},
+    "claude-haiku":              {"input": 1.00, "output": 5.00},
     "claude-sonnet-4-6":         {"input": 3.00, "output": 15.00},
-    "claude-opus-4-8":           {"input": 15.00, "output": 75.00},
+    "claude-opus-4-8":           {"input": 5.00, "output": 25.00},
     # Google Gemini (대략치 · 요율 변동 가능)
     "gemini-2.5-flash":          {"input": 0.30, "output": 2.50},
     "gemini-2.5-flash-lite":     {"input": 0.10, "output": 0.40},
     "gemini-2.0-flash":          {"input": 0.10, "output": 0.40},
     "gemini-1.5-flash":          {"input": 0.075, "output": 0.30},
 }
-_DEFAULT_PRICE = {"input": 0.80, "output": 4.00}
+_DEFAULT_PRICE = {"input": 1.00, "output": 5.00}
 
 
 def _active_labels() -> dict:
