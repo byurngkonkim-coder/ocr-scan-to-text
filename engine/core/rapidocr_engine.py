@@ -12,7 +12,7 @@ import threading
 import numpy as np
 from PIL import Image
 
-from core import config, hanja_reader
+from core import config, hanja_reader, page_heads, side_blocks
 from core.char_normalizer import has_jamo_decomposition
 from core.types import OCREngine, OCRResult
 
@@ -427,7 +427,7 @@ def _insert_anchors(lines: list[str], boxes, height: int, anchors: list[tuple[fl
 
 
 def run(image: Image.Image, lang: str = "kor+eng", fast: bool = False, refine: bool = True,
-        anchors: list[tuple[float, str]] | None = None) -> OCRResult:
+        anchors: list[tuple[float, str]] | None = None, lift_blocks: bool = False) -> OCRResult:
     """
     이미지에 RapidOCR(ONNX)을 실행하고 OCRResult 반환.
 
@@ -473,12 +473,21 @@ def run(image: Image.Image, lang: str = "kor+eng", fast: bool = False, refine: b
     # 0.0~1.0 score -> 0.0~100.0 스케일. 한자로 되살린 한문 줄(점수 0)은 쪽 신뢰도에 넣지 않는다
     confs = [s * 100.0 for s in line_scores if s > 0]
 
+    blocks: list = []
+    heads = None
     if len(line_boxes) == len(lines):
         ordered, ordered_boxes = _order_columns(lines, line_boxes)
         # 여러 단 쪽에서는 오른쪽 단의 짧은 줄이 '본문 밖 좁은 줄'로 보여 방주로 오인된다 → 1단 쪽만
-        if ordered == lines:
+        one_column = ordered == lines
+        if one_column:
             ordered, ordered_boxes = _lift_side_headings(lines, line_boxes)
         lines, line_boxes = _drop_page_footer(ordered, ordered_boxes)
+        if one_column and lift_blocks:      # 주석·인용·상자 글은 본문 줄 잇기에 섞이지 않게 떼어 둔다(R-24)
+            try:
+                heads = page_heads.candidates(lines, line_boxes)
+                lines, line_boxes, blocks = side_blocks.lift(lines, line_boxes, rgb_array)
+            except Exception as e:  # noqa: BLE001 — 가려내지 못하면 예전처럼 본문으로 둔다
+                logger.debug(f"따로 놓인 글 가려내기 생략: {e}")
     marked, marked_boxes = _join_sentence_wraps(_mark_paragraph_starts(lines, line_boxes), line_boxes)
     if anchors:   # 표 자리 표지 — 줄을 이은 뒤의 줄·상자로 높이를 맞춘다
         marked = _insert_anchors(marked, marked_boxes if len(marked_boxes) == len(marked) else None,
@@ -504,11 +513,13 @@ def run(image: Image.Image, lang: str = "kor+eng", fast: bool = False, refine: b
         confidence=avg_conf,
         engine=OCREngine.RAPIDOCR,
         has_jamo_split=jamo_split,
+        side_blocks=blocks,
+        heads=heads,
     )
 
 
 def smart_run(image: Image.Image, default_lang: str = "kor+eng", fast: bool = False, refine: bool = True,
-              anchors: list[tuple[float, str]] | None = None) -> OCRResult:
+              anchors: list[tuple[float, str]] | None = None, lift_blocks: bool = False) -> OCRResult:
     """
     로컬 OCR 진입점 — 한 번 읽고, 거의 영문인 쪽만 영문 모델로 다시 읽는다.
 
@@ -517,6 +528,8 @@ def smart_run(image: Image.Image, default_lang: str = "kor+eng", fast: bool = Fa
     호출부가 저신뢰 쪽처럼 Vision 폴백하거나 '검토 필요'로 남긴다.
     """
     extra = {"anchors": anchors} if anchors else {}   # 표가 있는 쪽만 — 표 자리 표지(본문 제자리 배치)
+    if lift_blocks:        # 결과의 side_blocks 를 자리에 넣을 줄 아는 호출부(ocr_gradio._finalize)만 켠다
+        extra["lift_blocks"] = True
 
     def once():
         res = run(image, lang=default_lang, fast=fast, refine=refine, **extra)

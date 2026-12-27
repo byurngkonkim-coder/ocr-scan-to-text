@@ -2,7 +2,7 @@
 import re
 from pathlib import Path
 
-from core import object_place
+from core import object_place, side_blocks
 from core.figure_detector import TABLE_TOKEN_RE, table_token
 from core.types import FileResult, OutputFormat
 
@@ -215,7 +215,7 @@ def place_tables(text: str, pages) -> str:
             for t, md in tables.items() if t not in used and not object_place.EMPTY_RE.search(md)]
     if rest:
         text = text.rstrip() + "\n\n" + "\n\n".join(rest)
-    return _clean(text)
+    return side_blocks.heal(_clean(text))
 
 
 def _clean(text: str) -> str:

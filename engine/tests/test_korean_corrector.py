@@ -150,3 +150,15 @@ def test_preserves(text):
 @pytest.mark.parametrize("src, want", FIX.items())
 def test_fixes(src, want):
     assert refine_korean_text(src) == want
+
+
+def test_stacked_josa_not_split():
+    """긴 덩어리를 조사 자리에서 가를 때 겹친 조사('에서는·으로는·에서의')를 갈라 홀로 선 '는·의' 를 만들지 않는다."""
+    assert refine_korean_text("한편으로일상에서는대립하는일") == "한편으로일상에서는 대립하는일"
+    assert refine_korean_text("시장에서의경쟁력을갖추고") == "시장에서의 경쟁력을갖추고"
+    assert refine_korean_text("다른 고전으로는맥킨지컨설턴트출신으로") == "다른 고전으로는 맥킨지컨설턴트출신으로"
+    # '의사' 는 낱말일 수 있다
+    assert "의 사결정" not in refine_korean_text("구성원들의의사결정활동이 필요하다")
+    assert "병에의 한" not in refine_korean_text("노인들이알츠하이머병에의한치매와")
+    assert "의 미를" not in refine_korean_text("어느순간에의미를찾는사람들은")
+    assert "의 사들" not in refine_korean_text("소유자로여겨지던의사들은이제")

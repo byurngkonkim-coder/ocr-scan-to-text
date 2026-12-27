@@ -13,6 +13,9 @@
 from __future__ import annotations
 
 import re
+
+from core import hanja_gloss
+from difflib import SequenceMatcher
 from bisect import bisect_left as _bisect
 from collections import Counter
 
@@ -88,8 +91,10 @@ _UNIT = r"(?:년|월|일|시|분|초|명|개|원|장|권|호|쪽|면|층|등|위
 _NUM_UNIT_RE = re.compile(rf"\d[%㎝㎞㎏㎎℃]?{_UNIT}(?![가-힣])|\d{_UNIT}[이가은는을를의에도과와로]")
 # 띄어 쓴 표 머리 낱말('합 계'·'의 견') — 이 목록만 본문으로 본다('돈 나' 같은 잡음 조각 제외)
 _SPACED_HEADER_RE = re.compile(r"^(?:합 계|총 계|소 계|의 견|총 평|비 고|구 분|항 목|내 용|평 가|점 수|순 위|합 산)$")
+# 줄 끝 '(고전 4:20).'·'(창 1:1-3)' 의 숫자 쪽 — 잡음으로 떼여 '(고전' 만 남던 것(말씀이힘이다 156곳 중 61곳, 2026-12-26)
 # 본문 토큰 꼴: 한자 병기 '건(件)', 숫자+한글 '2016년'·'1%만', 동그라미 숫자 '③PT', 한자+조사 '甲이'
-_CONTENT_TOKEN_RE = re.compile(rf"\([一-鿿]+(?:\)|$)|\d[%㎝㎞㎏㎎℃]?{_UNIT}|\d%[가-힣]|[①-⑳]|^[一-鿿]+[가-힣]{{1,2}}[.,:]?$")
+_CONTENT_TOKEN_RE = re.compile(rf"\([一-鿿]+(?:\)|$)|\d[%㎝㎞㎏㎎℃]?{_UNIT}|\d%[가-힣]|[①-⑳]|^[一-鿿]+[가-힣]{{1,2}}[.,:]?$"
+                               r"|^\(?\d{1,4}(?:[:;.,~\-–]\d{1,4})*\)[.,]?[\"”’']?$")
 
 
 def _is_junk_token(t: str) -> bool:
@@ -157,10 +162,15 @@ def _trim_junk_edges(line: str) -> str:
 _HANJA_RE = re.compile(r"[一-鿿㐀-䶿々]")
 
 
+# 뜻풀이 표제어 '樊遲:'·'韶:순(舜)임금' — 잡음으로 떼이던 것(공자의논어, 2026-12-26)
+_HANJA_LABEL_RE = re.compile(r"^[一-鿿]{1,8}[:：]")
+
+
 def _is_noise_token(t: str) -> bool:
     """본문 줄 안에 섞인 잡음 토큰('가令:乂■아', '乂', '#법을')인가. 한자 병기('(溫故知新)')는 본문."""
     # 한문 인용·한자 병기는 본문: '患人之不知己…也).”', '건(件)', '사(意思)’가'
-    if re.fullmatch(r"[(\[“\"‘']?[一-鿿]{2,}[)\]”\"’'.,]*", t) or _CONTENT_TOKEN_RE.search(t):
+    if (re.fullmatch(r"[(\[“\"‘']?[一-鿿]{2,}[)\]”\"’'.,]*", t) or _CONTENT_TOKEN_RE.search(t)
+            or _HANJA_LABEL_RE.match(t)):
         return False
     # 한글 사이에 괄호 없이 낀 한자 낱말('세키新井白石가'가 띄어 읽혀 생긴 '키新井白石가')도 본문
     if re.search(r"[가-힣]{2}", t) or re.search(r"[가-힣][一-鿿]{2,}|[一-鿿]{2,}[가-힣]", t):  # 한글 낱말이 있으면 토큰은 남기고 앞뒤 잡음만 뗀다(_strip_token_edges)
@@ -188,7 +198,10 @@ def _strip_token_edges(t: str, keep_guil: bool = False) -> str:
     keep_guil: 줄에 짝 맞는 '«…»'가 있으면 '«»'는 떼지 않는다."""
     # '인재(人'처럼 줄 끝에서 갈린 한자 병기의 앞부분도 본문
     if (not re.search(r"[가-힣]{2}", t) or re.search(r"\([一-鿿]+(?:\)|$)", t)
-            or _HANJA_WORD_RE.match(t) or _HANJA_TO_RE.match(t)):
+            or _HANJA_WORD_RE.match(t) or _HANJA_TO_RE.match(t) or _HANJA_LABEL_RE.match(t)
+            or re.match(r"[一-鿿]+\)", t)          # '이오 夷吾)로' — 여는 괄호를 못 읽은 병기
+            # '欲廉者욕렴자' — 바로 뒤 한글이 그 독음이면 본문
+            or (m := re.match(r"([一-鿿]{2,})([가-힣]+)", t)) and hanja_gloss.is_pair(m[2][:len(m[1])], m[1])):
         return t
     cls = "[一-鿿㐀-䶿々^■•*~`]" if keep_guil else "[一-鿿㐀-䶿々^■•*«»~`]"
     # 한글 뒤에 괄호 없이 붙은 한자 2자↑('반야심경般若心經'·'묘산廟算')는 병기 — 뒤쪽은 떼지 않는다
@@ -490,6 +503,38 @@ def _strip_part_headers(pages: list[str]) -> tuple[list[str], int]:
     return out, n
 
 
+_POLITE_END_RE = re.compile(r"[가-힣](?:니다|시다)(?![가-힣]*[·\d])|니다[.!?]|[습입합됩]니(?![가-힣])")
+_SPAN_ALIKE = 0.5          # 다른 쪽에서 지울 구간과 이만큼 닮아야 같은 머리글(깨져 읽힌 꼴 허용)
+_SPAN_PEERS = 2            # 닮은 구간이 다른 쪽에 이만큼은 있어야 머리글
+
+
+def _cut_of(line: str, left: str) -> str:
+    """line 에서 left 를 만들며 지운 글(한글·영문만)."""
+    a, b = line.split(), left.split()
+    ops = SequenceMatcher(None, a, b, autojunk=False).get_opcodes()
+    return " ".join(" ".join(a[p:q]) for tag, p, q, _, _ in ops if tag != "equal")
+
+
+def _body_cuts(cuts: dict[tuple[int, int], str]) -> set[tuple[int, int]]:
+    """지우려는 구간 가운데 머리글이 아니라 본문인 것. 쪽이 짧은 책은 '했습니다'·'사람들' 같은 흔한 말도 쪽 가장자리에
+    되풀이돼 머리글 조각으로 배운다 — 행복잠언3000 은 39곳이 모두 본문이었다('악처였습니다.사람들이', 2026-12-26).
+    문장 끝맺음이 들었거나, 닮은 구간이 다른 쪽에 거의 없으면 본문이다."""
+    sk = {k: _skel(t) for k, t in cuts.items()}
+    pages_of: dict[str, set[int]] = {}
+    for (pi, _), s in sk.items():
+        pages_of.setdefault(s, set()).add(pi)
+
+    def peers(s: str, pi: int) -> bool:
+        got: set[int] = set()
+        for t, ps in pages_of.items():
+            if t == s or (s and t and (s in t or t in s)) or SequenceMatcher(None, s, t, autojunk=False).ratio() >= _SPAN_ALIKE:
+                got |= ps - {pi}
+                if len(got) >= _SPAN_PEERS:
+                    return True
+        return False
+    return {k for k, t in cuts.items() if _POLITE_END_RE.search(t) or not peers(sk[k], k[0])}
+
+
 def strip_fuzzy_headers(pages: list[str]) -> tuple[list[str], int]:
     """쪽마다 다르게 깨져 읽힌 머리글 구간을 지운다. (쪽들, 지운 줄 수)"""
     pages, n_part = _strip_part_headers(pages)
@@ -497,8 +542,9 @@ def strip_fuzzy_headers(pages: list[str]) -> tuple[list[str], int]:
     if not hg:
         return pages, n_part
     out, n = [], n_part
-    for p in pages:
-        new = []
+    plan: dict[tuple[int, int], str] = {}
+    cuts: dict[tuple[int, int], str] = {}
+    for pi, p in enumerate(pages):
         lines = p.splitlines()
         filled = [i for i, l in enumerate(lines) if l.strip()]
         edges = set(filled[:2] + filled[-2:])
@@ -510,6 +556,13 @@ def strip_fuzzy_headers(pages: list[str]) -> tuple[list[str], int]:
             # (본문 문장 일부를 지우던 것: '…효문제는 또 종실의 딸을…' 2천년의강의 실측)
             if s and i not in edges:
                 s = l
+            if s != l:
+                plan[pi, i], cuts[pi, i] = s, _cut_of(l, s)
+    keep = _body_cuts(cuts)
+    for pi, p in enumerate(pages):
+        new = []
+        for i, l in enumerate(p.splitlines()):
+            s = l if (pi, i) in keep else plan.get((pi, i), l)
             if s != l and DEBUG_LOG is not None:
                 DEBUG_LOG.append((l, s))
             if s != l:

@@ -494,8 +494,17 @@ def _segment_long_token(token: str) -> str:
     for josa in ["에서", "으로", "에게", "부터", "까지", "을", "를", "에", "의", "로", "와", "과"]:
         idx = token.find(josa)
         if 2 <= idx <= len(token) - len(josa) - 2:
-            left = token[:idx + len(josa)]
-            right = token[idx + len(josa):]
+            end = idx + len(josa)
+            # 겹친 조사는 함께 앞말에 — '사회에서는연결을' 을 '사회에서 는연결을' 로 갈라 홀로 선 '는·의·를' 을 만들었다
+            # (결과 60권 1,700여 곳, 2026-12-26). '의사' 는 낱말('의사결정')일 수 있어 가르지 않고 둔다
+            if token.startswith("의사", end) or (josa == "의" and token.startswith("사", end)):
+                continue
+            # '의' 는 두 글자 조사 뒤에서만('병에의한' 은 '병에 의한'), '의미·의견·의지…' 낱말이면 조사가 아니다
+            if josa not in ("을", "를", "의") and (token[end] in "는를" or (
+                    len(josa) == 2 and token[end] == "의" and token[end + 1] not in "미견지식욕심무문존도료뢰학외논결한해하거")):
+                end += 1
+            left = token[:end]
+            right = token[end:]
             if len(right) >= 2 and not right.startswith(("서", "부터")):   # '으로서'·'에서'·'으로부터' 를 자르지 않는다
                 # 분리 후보 유효성 검증
                 return _segment_long_token(left) + " " + _segment_long_token(right)

@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from statistics import median
 
@@ -56,6 +56,7 @@ class Margins:
     skip_pages: frozenset[int] = frozenset()   # 가리지 않는 앞부분 쪽(띠 안에 머리글·바닥글 아닌 줄이 있음)
     top_x: tuple[tuple[float, float], ...] = ()      # 본문 쪽 머리글 줄의 (왼쪽, 오른쪽) — 앞부분 쪽 판별 기준
     bottom_x: tuple[tuple[float, float], ...] = ()   # 본문 쪽 바닥글 줄의 (왼쪽, 오른쪽)
+    kept: list[str] = field(default_factory=list)    # 쪽마다 다른 글(소제목)이라 가리지 않은 방향
 
     @property
     def active(self) -> bool:
@@ -69,7 +70,8 @@ class Margins:
             parts.append(f"아래 {1 - self.bottom:.1%}")
         where = "·".join(parts) if parts else "가릴 머리글·바닥글 없음"
         skip = f", 앞부분 {len(self.skip_pages)}쪽 제외" if parts and self.skip_pages else ""
-        return f"여백 자동 측정(본문 쪽 {self.body_pages}/{self.sampled}): {where}{skip}"
+        kept = f", {'·'.join(self.kept)}쪽 띠는 쪽마다 다른 글(소제목)이라 가리지 않음" if self.kept else ""
+        return f"여백 자동 측정(본문 쪽 {self.body_pages}/{self.sampled}): {where}{skip}{kept}"
 
 
 def sample_pages(total: int) -> list[int]:
@@ -222,8 +224,92 @@ def _detect_boxes(image: Image.Image) -> list[Box]:
              float(b[:, 0].min()) / w, float(b[:, 0].max()) / w) for b in boxes]
 
 
+NEIGHBORS = (-2, 2, -1, 1, -4, 4)   # 짝·홀 쪽 머리글이 달라도 이웃 쪽에 같은 글이 있다
+SAME_PAGES = 2               # 이웃 두 쪽 이상에 있어야 머리글 — 한 쪽뿐이면 두 쪽짜리 절의 제목이다(영어회화공식패턴)
+FIXED_PAGES = 4              # 가로 자리가 이웃 네 쪽에서 같으면 화면 메뉴(아이콘이라 읽을 때마다 글자가 다르다)
+SAME_TEXT = 0.85             # 이웃 쪽 줄과 이만큼 닮으면 같은 머리글(글자 한둘 오인식 허용)
+FIXED_ANYWHERE = 5           # 이웃 쪽과 책 전체 표본 쪽을 합쳐 이만큼 같은 자리면 뷰어 메뉴(몇 쪽에서 덜 읽혀도)
+BAND_PAGES = 6               # 띠 글을 읽어 볼 표본 쪽 수(쪽마다 이웃 쪽까지 읽는다)
+BAND_READ_H = 740
+CONTENT_PAGES = 2            # 이웃 쪽에 없는 글줄이 이 쪽 수 이상이면 그 띠는 본문(소제목)이다
+CONTENT_SHARE = 0.25         # 그리고 글자 있는 표본 쪽의 이 비율 이상
+
+
+def _band_key(line: str) -> str:
+    """견줄 글자만(숫자·부호·띄어쓰기 뺌) — 쪽번호만 다른 머리글은 같은 글이 된다."""
+    return "".join(ch for ch in line if ch.isalpha())
+
+
+def band_is_content(pages: list[int], lines_of, total: int) -> bool:
+    """가리려는 띠의 글이 머리글·바닥글이 아니라 쪽마다 다른 본문(소제목)인가.
+
+    위치만 보면 전자책 화면 PDF 의 절 제목(절마다 새 쪽 맨 위)이 머리글과 같다 — 2026-12-26 「50부터는인생관」은
+    절 제목이 모든 쪽에서 가려져 판독 원문에도 남지 않았다(「내 인생의 모티브는 무엇일까?」).
+    lines_of(쪽) 은 그 쪽 띠의 (글, 왼쪽 끝, 오른쪽 끝) 목록(너비 대비). 쪽번호뿐인 띠(글자 2자 미만)는 세지 않는다.
+    """
+    from difflib import SequenceMatcher
+
+    def lettered_lines(n: int) -> list[tuple[str, float, float]]:
+        return [(k, l, r) for t, l, r in lines_of(n) if len(k := _band_key(t)) >= 2]
+
+    def is_header(text: str, left: float, right: float, n: int) -> bool:
+        same = fixed = 0
+        for d in NEIGHBORS:
+            if not 1 <= n + d <= total:
+                continue
+            near = lettered_lines(n + d)
+            same += any(SequenceMatcher(None, text, b).ratio() >= SAME_TEXT for b, _, _ in near)
+            fixed += any(abs(left - l) < BAND_X_TOL / 2 and abs(right - r) < BAND_X_TOL / 2 for _, l, r in near)
+            if same >= SAME_PAGES or fixed >= FIXED_PAGES:
+                return True
+        far = [p for p in pages if p != n and p - n not in NEIGHBORS]
+        fixed += sum(any(abs(left - l) < BAND_X_TOL / 2 and abs(right - r) < BAND_X_TOL / 2
+                         for _, l, r in lettered_lines(p)) for p in far)
+        return fixed >= FIXED_ANYWHERE
+
+    lettered = odd = 0
+    for n in pages:
+        keys = lettered_lines(n)
+        if not keys:
+            continue
+        lettered += 1
+        # 줄마다 본다 — 되풀이되는 책 제목 밑에 절 제목이 함께 있는 띠도 가리지 않게
+        odd += not all(is_header(*k, n) for k in keys)
+    return odd >= max(CONTENT_PAGES, CONTENT_SHARE * lettered)
+
+
 _cache: dict[tuple, Margins | None] = {}
 _lock = threading.Lock()
+
+
+def _keep_content_bands(p: Path, m: Margins, pages: list[int], total: int) -> None:
+    """띠의 글을 실제로 읽어, 쪽마다 다른 본문(소제목)이면 그 방향은 가리지 않게 m 을 고친다."""
+    from core import pdf_splitter, rapidocr_engine
+    memo: dict[tuple[str, int], list[tuple[str, float, float]]] = {}
+    step = max(1, len(pages) // BAND_PAGES)
+    pages = pages[::step][:BAND_PAGES]
+
+    def reader(side: str):
+        def lines_of(n: int) -> list[tuple[str, float, float]]:
+            if (side, n) not in memo:
+                img = next(pdf_splitter.iter_pdf_pages(p, dpi=MEASURE_DPI, first_page=n, last_page=n), None)
+                if img is None:
+                    return []
+                w, h = img.size
+                box = (0, 0, w, int(h * m.top)) if side == "top" else (0, int(h * m.bottom), w, h)
+                # 띠만 잘라 주면 판독기가 짧은 변을 736px 로 키우느라 가로가 수천 픽셀이 된다 — 아래에 흰 여백을 댄다
+                page = Image.new("RGB", (w, max(box[3] - box[1], BAND_READ_H)), "white")
+                page.paste(img.convert("RGB").crop(box), (0, 0))
+                memo[side, n] = [(t, x / w, (x + bw) / w) for t, _, (x, _, bw, _) in rapidocr_engine.read_boxes(page)]
+            return memo[side, n]
+        return lines_of
+
+    if m.top > 0 and band_is_content(pages, reader("top"), total):
+        m.top, m.top_x = 0.0, ()
+        m.kept.append("위")
+    if m.bottom < 1 and band_is_content(pages, reader("bottom"), total):
+        m.bottom, m.bottom_x = 1.0, ()
+        m.kept.append("아래")
 
 
 def measure(pdf_path: str | Path, total: int) -> Margins | None:
@@ -242,6 +328,8 @@ def measure(pdf_path: str | Path, total: int) -> Margins | None:
     pages = sample_pages(total)
     sampled = {n: boxes_of(n) for n in pages}
     m = measure_from_boxes(list(sampled.values()), sampled=len(pages))
+    if m is not None and m.active:
+        _keep_content_bands(p, m, pages, total)
     if m is not None and m.active:
         # 앞부분(표지·속표지·머리말·목차)은 쪽마다 본다 — 띠에 긴 줄이 걸치면 그 쪽은 가리지 않는다
         m.skip_pages = frozenset(n for n in range(1, min(pages))

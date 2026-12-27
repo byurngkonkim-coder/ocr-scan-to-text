@@ -177,11 +177,13 @@ def refine_from_pages(page_file: Path) -> tuple[str, list, dict]:
     return (fixed if n and len(fixed) == len(md) else md), pages, meta
 
 
-def reprocess(stem: str) -> tuple[Path, dict]:
+def reprocess(stem: str, src_dir: Path | None = None, out_dir: Path | None = None) -> tuple[Path, dict]:
+    """src_dir·out_dir: 02_결과 밖의 책(F:\\…\\01_MD재처리)을 다른 폴더에 만들 때(tools/improve_md.py)."""
     import ocr_gradio
     from core import remake_md, storage_manager, writer
     from core.types import OutputFormat
-    src = RESULTS / f"{stem}.md"
+    src_dir, out_dir = src_dir or RESULTS, out_dir or OUT_DIR
+    src = src_dir / f"{stem}.md"
     from core import user_typos
     info = read_book_info(INFO_DIR / f"{stem}.txt")
     # 쪽 원문 파일이 있는 책(2026-11-10 이후 새 공정)은 판독 원문에서 정제부터 다시 한다 — 정제 규칙·사전을 고친 것이
@@ -208,11 +210,11 @@ def reprocess(stem: str) -> tuple[Path, dict]:
     logs: list[str] = []
     _, md = ocr_gradio._structured_texts(body, {"toc_entries": entries, "toc_note": note}, OutputFormat.MD,
                                          logs, pages, head)
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
-    out = OUT_DIR / f"{stem}.md"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out = out_dir / f"{stem}.md"
     out.write_text(md, encoding="utf-8")
     tables = None
-    if (OUT_DIR / "_표" / f"{stem}.json").exists():   # 지금 엔진으로 다시 뽑은 표가 있으면 바꿔 넣는다(refresh_tables)
+    if out_dir == OUT_DIR and (OUT_DIR / "_표" / f"{stem}.json").exists():   # 지금 엔진으로 다시 뽑은 표가 있으면 바꿔 넣는다(refresh_tables)
         import refresh_tables
         tables = refresh_tables.splice(stem)
         # 새로 넣은 표 칸에도 오타 사전·이 책 고침을 — 칸 글자 OCR 오인식('경행사'·'따고드는', 2x2Matrix)

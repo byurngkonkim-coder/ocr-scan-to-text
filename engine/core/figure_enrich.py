@@ -23,7 +23,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from core import config, diagram_box, layout_detect, object_place, page_store, storage_manager
+from core import config, diagram_box, layout_detect, object_place, page_store, side_blocks, storage_manager
 
 BACKUP_ROOT = Path(__file__).resolve().parent.parent.parent / "_백업"
 INPUT_DIR = Path(__file__).resolve().parent.parent.parent / "01_입력"
@@ -64,7 +64,7 @@ def targets(pages) -> list[int]:
     """표·그림 감지 기록이 있는 쪽 + 감지가 놓쳤지만 글로 보아 표·그림이 있는 쪽(제목 줄·숫자 줄 몰림).
     숫자로경영하라 1·2·3(2026-12-13): 표 쪽 28곳 중 24곳을 감지가 놓쳤다."""
     return [p.page_num for p in pages if not p.is_blank
-            and (p.figures or _looks_like_figure(p.corrected_text or p.raw_text))]
+            and (any(not side_blocks.is_block(f) for f in p.figures) or _looks_like_figure(p.corrected_text or p.raw_text))]
 
 
 def cache_path(md_path: Path | str) -> Path:

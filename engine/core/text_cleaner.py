@@ -29,7 +29,7 @@ from core import config
 from core import gemini_vision as _gemini
 from core import ollama_vision as _ollama
 from core import noise_rules
-from core import spacing, verse_rules
+from core import hanja_gloss, number_spacing, para_flow, punct_spacing, spacing, verse_rules
 from core import toc_headings
 from core.postprocessor import _PAGE_FOOTER_LINE, _FIGURE_CAPTION_RE
 
@@ -175,13 +175,39 @@ def mark_headings(pages: list[str], entries: list[dict], toc_pages: list[int], s
     제목 바로 위 표지 줄('⟨TABLE:199-1⟩' / '3.수입보험도 있습니다.')까지 제목으로 묶어 표지를 지웠다 —
     그 표·그림은 제자리 대신 결과 끝에 붙었다(현직자를위한무역실무 132개 중 6개, 2026-11-16).
     toc_headings.py 는 MyOCR 와 같은 파일이라 고치지 않고, 표지 줄에 긴 덧글을 붙였다 떼어 묶이지 않게 한다."""
-    guarded = [_TABLE_TOKEN_LINE_RE.sub(lambda m: m.group(1) + _TOKEN_GUARD, p) for p in pages]
-    return [_TOKEN_GUARD_RE.sub(r'\1', p) for p in toc_headings.mark_headings(guarded, entries, toc_pages, stats)]
+    guarded = [_guard_sentence_ends(p, entries) for p in pages]
+    guarded = [_TABLE_TOKEN_LINE_RE.sub(lambda m: m.group(1) + _TOKEN_GUARD, p) for p in guarded]
+    return [_TOKEN_GUARD_RE.sub(r'\1', p).replace(_TOKEN_GUARD, "")
+            for p in toc_headings.mark_headings(guarded, entries, toc_pages, stats)]
+
+
+_SHORT_END_RE = re.compile(r'^.{1,20}[.!?]["”’)」]*$')
+
+
+def _guard_sentence_ends(page: str, entries: list[dict]) -> str:
+    """제목 바로 앞의 짧은 문장 끝('…크게 훼손하기 때문' / '이다.' / '이너게임과 아우터게임')에 덧글을 붙여 제목으로 묶이지
+    않게 한다 — 제목과 80% 닮으면 같은 줄로 보아 '이다.'를 지웠다(이너게임, 2026-12-27). 제목의 뒷줄은 그대로 둔다."""
+    norm = toc_headings._norm
+    titles = [norm(e["title"]) for e in entries]
+    lines = page.split("\n")
+    for k in range(1, len(lines)):
+        line, prev = lines[k].strip(), lines[k - 1].strip()
+        if not _SHORT_END_RE.match(line) or not norm(prev) or re.search(r'[.!?]["”’)」]*$', prev):
+            continue
+        n, p = norm(line), norm(prev)
+        if any(p in t or t in p + n and len(t) >= 5 and t.endswith(n) for t in titles) or (len(n) > 4 and any(n in t for t in titles)):
+            continue
+        # 차례와 글자가 조금 다른 물음 제목('…무엇을 알 수 있나요?')은 제목이다 — 제목 전체나 끝부분과 견준다
+        if len(n) > 4 and any(SequenceMatcher(None, n, s).ratio() >= .6 for t in titles for s in (t, t[-len(n):])):
+            continue
+        lines[k] += _TOKEN_GUARD
+    return "\n".join(lines)
 
 
 def iter_clean(pages: list[str], drop_front_matter: bool = False, on_chunk=None,
                report_out: dict | None = None, local: bool = False,
-               raw_pages: list[str] | None = None, toc: dict | None = None):
+               raw_pages: list[str] | None = None, toc: dict | None = None,
+               plates: dict[str, list[str]] | None = None, flow: para_flow.Flow | None = None):
     """
     제너레이터: 청크 처리마다 (done_chunks, total_chunks) 를 yield 하고,
     마지막에 정제된 전체 본문을 return(StopIteration.value)한다.
@@ -362,32 +388,47 @@ def iter_clean(pages: list[str], drop_front_matter: bool = False, on_chunk=None,
         # 한 줄에 붙은 한글 문장과 영어 문장을 줄바꿈으로 가른다(가독성 — 단락은 유지)
         text, _ = noise_rules.split_language_lines(text)
     # 번호 붙은 항목(명언집 등)마다 단락 복원 — 연속 번호 항목 책일 때만(일반 문서의 표·목록 보호)
-    if rules_mode and noise_rules.is_numbered_book(text):
-        text, _ = noise_rules.redistribute_number_stacks(text)   # 여백 번호가 몰려 읽힌 것부터 제자리로
-        text, _ = noise_rules.paragraph_entries(text)
+    # 제목 줄은 감춘다 — '# 001 열정을 품으라' 가 이어지는 책(행복잠언3000)을 명언집으로 보고 '#' / '001 …' 로 갈랐다
+    (hidden_text,), held = _hide_headings([text])
+    if rules_mode and noise_rules.is_numbered_book(hidden_text):
+        hidden_text, _ = noise_rules.redistribute_number_stacks(hidden_text)   # 여백 번호가 몰려 읽힌 것부터 제자리로
+        hidden_text, _ = noise_rules.paragraph_entries(hidden_text)
+        text = _show_headings([hidden_text], held)[0]
     if rules_mode:   # 맨 끝 — 줄이 다 자리 잡은 뒤 붙어 쓴 한글만 띄운다(R-17, 넣기만 함)
         # 장·절 제목 줄(R-18)은 빼고 — 맨 앞 차례 목록과 제목 글자가 달라지지 않게
         n_sp = 0
 
         def _fix(t: str) -> str:
             nonlocal n_sp
+            t = hanja_gloss.tidy(t)[0]                   # 짝을 먼저 묶어야 '이오 夷吾)' 의 이름이 갈리지 않는다(R-23)
             t, k = spacing.fix_spacing(t)
-            n_sp += k
+            t, k2 = punct_spacing.fix_punct_spacing(t)    # 부호·'수 있다' 둘레(R-19)
+            t, k3 = number_spacing.fix_number_spacing(t)  # 숫자 둘레(R-21)
+            n_sp += k + k2 + k3
             return t
         text = keep_headings(_fix, text) if toc_entries else _fix(text)
         if n_sp:
             report["warnings"].append(f"붙어 쓴 낱말 띄어쓰기 {n_sp}곳 교정 (정제 전 원문 사본에서 확인 가능)")
+    if rules_mode:
+        text = hanja_gloss.drop_stray(text)
+        text, n_gloss = hanja_gloss.tidy(text)      # 한자 병기 표기(R-23)
+        if n_gloss:
+            report["warnings"].append(f"한자 병기 {n_gloss}곳 정리 ('한글(漢字)' 꼴로 맞추고 못 읽은 빈 괄호 제거)")
     text = unify_paragraph_breaks(text)
+    if flow and rules_mode:      # 원문의 들여쓰기·찬 줄로 뭉친 문단은 나누고 끊긴 문장은 잇는다(R-22)
+        text, n_split, n_join = para_flow.fix_flow(text, flow)
+        if n_split or n_join:
+            report["warnings"].append(f"뭉친 문단 {n_split}곳 나눔, 끊긴 문장 {n_join}곳 이음 (판독 원문의 줄 모양 기준)")
     guessed: list[dict] = []
     if not toc_entries:     # 차례를 못 찾은 책 — 본문의 장 번호표 줄로 장을 세운다
-        text, guessed = infer_chapters(text, toc_plain)
+        text, guessed = infer_chapters(text, toc_plain, plates)
         toc_entries.extend(guessed)       # report(_out) 의 toc_entries 와 같은 목록
     if toc_entries:
         # 흩어진 제목부터 — rematch 가 제목 앞부분만 같은 줄을 먼저 잡아 차례 제목을 그 줄로 바꾼다(삶의지혜)
         text, _ = place_split_titles(text, toc_entries)
         text = rematch_headings(text, toc_entries, toc_stats, respace=rules_mode)   # found·missing 도 여기서
         report["toc_note"] = (f"차례를 찾지 못해 본문에서 장 제목 {len(guessed)}개를 추정(제N장·CHAPTER N 꼴 줄)"
-                              if guessed else toc_headings.report(toc_entries, toc_stats))
+                              if guessed else (toc or {}).get("note") or toc_headings.report(toc_entries, toc_stats))
         if report_out is not None:
             report_out["toc_note"] = report["toc_note"]
         text = toc_headings.space_headings(text)   # 장·절 제목 줄 앞뒤 빈 줄(R-18)
@@ -605,9 +646,13 @@ def rematch_headings(text: str, entries: list[dict], stats: dict, respace: bool,
     pos = 0
     for e in entries:
         h = toc_headings._heading(e)
-        k = next((i for i in range(pos, len(lines)) if lines[i] == h), None)
+        # 정제가 제목 줄의 띄어쓰기를 바꿨어도('사과의5가지' → '사과의 5가지') 같은 제목이다 — 차례 글자로 맞춘다
+        bare = re.sub(r'\s+', '', h)
+        k = next((i for i in range(pos, len(lines))
+                  if lines[i].startswith("#") and re.sub(r'\s+', '', lines[i]) == bare), None)
         at.append(k)
         if k is not None:
+            lines[k] = h
             pos = k + 1
     for ei, k in _best_title_lines(lines, entries, at, exact).items():
         e = entries[ei]
@@ -628,7 +673,7 @@ def rematch_headings(text: str, entries: list[dict], stats: dict, respace: bool,
         renamed = {}
         for e in entries:
             old = toc_headings._heading(e)
-            e["title"] = spacing.fix_spacing(e["title"])[0]
+            e["title"] = number_spacing.space_numbers(spacing.fix_spacing(e["title"])[0])
             renamed[old] = toc_headings._heading(e)
         text = "\n".join(renamed.get(l, l) for l in text.split("\n"))
     return text
@@ -1571,7 +1616,7 @@ _CHAPTER_MIN = 3
 _BOOK_PART_RE = re.compile(r'^book\s*\d', re.I)
 
 
-def infer_chapters(text: str, toc: dict[str, str] | None = None) -> tuple[str, list[dict]]:
+def infer_chapters(text: str, toc: dict[str, str] | None = None, plates: dict[str, list[str]] | None = None) -> tuple[str, list[dict]]:
     """차례가 없는 책 — 본문의 장 번호표 줄('CHAPTER 1'·'제1장 집중의 힘'·'1부')을 '#' 제목으로, 차례 항목도 만든다.
     (Alignment·FocalPoint·1Q84·IDEAHACKS49 실측 — 차례를 못 찾아 수십만 자가 한 덩어리였다)
     오탐 방지: 40자 이하 줄만, 번호가 1·2·3… 차례대로 이어질 때만(같은 번호 반복·앞선 차례 잔재는 건너뜀 —
@@ -1580,6 +1625,7 @@ def infer_chapters(text: str, toc: dict[str, str] | None = None) -> tuple[str, l
     장·부가 모두 3개 미만이면 하지 않는다. 'BOOK 1 APRIL-JUNE' 은 부(1Q84).
     번호표만 있는 줄('1장')은 다음 짧은 제목 줄을 붙인다(_title_after_label) — 인용문·문장은 붙이지 않는다(FocalPoint).
     toc: 쪽번호 없는 차례에서 읽은 장 제목(unnumbered_toc_titles) — 있으면 번호표 줄의 제목은 차례 글자로.
+    plates: 장 표제 쪽에서 읽은 여러 줄 제목(plate_titles) — '제1장' 뒤 본문에서 그만큼을 제목으로 옮긴다.
     글자는 그대로."""
     lines = text.split("\n")
     picks: list[tuple[int, int]] = []          # (줄 번호, 단계 꼴 0=부 1=장)
@@ -1592,6 +1638,9 @@ def infer_chapters(text: str, toc: dict[str, str] | None = None) -> tuple[str, l
         m = re.search(r'\d+', l)
         if kind not in (0, 1) or not m:
             continue
+        if _BARE_LABEL_RE.match(l.rstrip('.')) and _REFERENCE_RE.match(
+                next((x.strip() for x in lines[i + 1:i + 6] if x.strip()), '')):
+            continue                          # 책 뒤 참고문헌을 장별로 나눈 '1장.'
         rest = toc_headings._LABEL_RE.sub("", l)
         if rest and re.search(r'\d\s*$', rest):
             continue
@@ -1610,9 +1659,11 @@ def infer_chapters(text: str, toc: dict[str, str] | None = None) -> tuple[str, l
     for i, kind in picks:
         title = lines[i].strip()
         if _BARE_LABEL_RE.match(title):
-            add, used = _title_after_label(lines, i, {p for p, _ in picks})
+            plate = next(filter(None, (_plate_from_body(lines, i, w)
+                                       for w in (plates or {}).get(_label_key(title) or "", []))), None)
+            add, used = plate or _title_after_label(lines, i, {p for p, _ in picks})
             want = _toc_rest((toc or {}).get(_label_key(title) or "", ""))
-            if want and _alnum(add) != _alnum(want):
+            if want and not plate and _alnum(add) != _alnum(want):
                 # 다음 줄이 차례 제목 앞부분이면('창의적인' / 차례 '창의적인갈등') 띄어쓰기는 그 줄을 따른다
                 head = add if add and _alnum(want).startswith(_alnum(add)) else ""
                 tail = _skip_alnum(want, len(_alnum(head))).strip()
@@ -1662,6 +1713,65 @@ def _title_after_label(lines: list[str], i: int, labels: set[int]) -> tuple[str,
             and len(first) + len(lines[b].strip()) <= _CHAPTER_LINE_MAX:
         used.append(b)
     return " ".join(lines[k].strip() for k in used), used
+
+
+_REFERENCE_RE = re.compile(r'(?:\d+\s*[.)]\s*)?(?:https?:|<)')
+_PLATE_LINES = 5         # 장 표제의 제목 줄 수 상한 — 넘으면 절 목록이 붙은 쪽
+
+
+def plate_titles(pages: list[str]) -> dict[str, list[str]]:
+    """장 표제 쪽('제1장' / '상대의' / '머릿속을 바꾸는' / '결정적 3분')의 제목 전체 — {'장1': ['상대의 머릿속을…']}.
+    번호표가 쪽 첫 두 줄에 홀로 있을 때만. 짧은 줄이 끝나는 데(긴 본문 줄·인용문)까지. 같은 번호가 또 나오면 모두 둔다(본문과 맞는 것을 쓴다)."""
+    out: dict[str, list[str]] = {}
+    for page in pages:
+        ls = [l.strip() for l in page.split("\n") if l.strip()]
+        at = next((k for k, l in enumerate(ls[:2]) if _BARE_LABEL_RE.match(l)), None)
+        if at is None:
+            continue
+        got: list[str] = []
+        for l in ls[at + 1:]:
+            if len(l) > _SPLIT_LINE_MAX or re.match(r'[“"‘「『〈《(<⟨|\-–]|\d+[.)]', l) or re.search(r'[.。,;:]$', l):
+                break
+            got.append(l)
+        key, title = _label_key(ls[at]), " ".join(got)
+        if not key or not 1 <= len(got) <= _PLATE_LINES or not 2 <= len(_alnum(title)) <= _CHAPTER_LINE_MAX:
+            continue
+        if title not in out.setdefault(key, []):
+            out[key].append(title)
+    return out
+
+
+def _plate_from_body(lines: list[str], i: int, want: str) -> tuple[str, list[int]] | None:
+    """번호표 줄 i 뒤 본문이 표제 제목 want 로 시작하면 그 부분을 떼어 (제목, 다 쓴 줄 번호). 남는 글은 그 줄에 둔다."""
+    key = _alnum(want)
+    if not key:
+        return None
+    # 본문에서 글자가 빠지거나 더 읽힌 만큼 길이가 어긋난다('50!' 이 빠진 표제) — 앞뒤 세 글자 안에서 가장 닮은 자리에서 자른다
+    near = _alnum(" ".join(l for l in lines[i + 1:i + 12] if not _PAGE_MARK_LINE_RE.match(l.strip())))
+    left = max(range(max(1, len(key) - 3), len(key) + 4),
+               key=lambda n: SequenceMatcher(None, near[:n], key, autojunk=False).ratio())
+    got, used, rest = [], [], None
+    for k in range(i + 1, min(i + 12, len(lines))):
+        s = lines[k].strip()
+        if not s or _PAGE_MARK_LINE_RE.match(s):
+            continue
+        n = len(_alnum(s))
+        if n <= left:
+            got.append(s)
+            used.append(k)
+            left -= n
+        else:
+            tail = _skip_alnum(s, left)
+            got.append(s[:len(s) - len(tail)].strip())
+            rest, left = (k, tail.strip()), 0
+        if not left:
+            break
+    title = " ".join(x for x in got if x)
+    if left or SequenceMatcher(None, _alnum(title), _alnum(want), autojunk=False).ratio() < 0.85:
+        return None
+    if rest:
+        lines[rest[0]] = rest[1]
+    return title, used
 
 
 _TOC_MORE_PAGES = 4      # 차례 쪽 뒤로 이어 읽는 쪽 수

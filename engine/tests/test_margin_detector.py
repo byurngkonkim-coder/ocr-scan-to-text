@@ -196,3 +196,70 @@ def test_cli_masks_pages_with_measured_margins(monkeypatch, tmp_path):
     assert out[2].getpixel((50, 43)) == BLACK     # 본문 그대로
     monkeypatch.setattr(config, "get_auto_margin", lambda: False)
     assert ocr_tool._mask_margins(tmp_path / "x.pdf", pages, verbose=False) is pages
+
+
+def _band(texts):
+    return lambda n: [(t, 0.1, 0.1 + 0.03 * len(t)) for t in texts.get(n, [])]
+
+
+def test_changing_subheads_in_band_are_content():
+    """전자책 화면 — 절마다 새 쪽 맨 위에 온 소제목은 머리글이 아니다(50부터는인생관, 2026-12-26)."""
+    heads = ["모티브는 무엇일까", "만남이 바뀌는 때", "혼자 걷는 연습", "책장을 비우다", "오래된 친구", "저녁의 식탁"]
+    texts = {10 * i + 5: [t] for i, t in enumerate(heads)}
+    assert md.band_is_content(sorted(texts), _band(texts), 80)
+
+
+def test_running_header_in_band_is_not_content():
+    # 쪽번호만 다르고 짝수·홀수 쪽 머리글이 다르다. 한 글자쯤 잘못 읽혀도 같은 머리글이다
+    texts = {n: [f"제3장 경쟁전략의 이해 {n}" if n % 2 else f"{n} 마이클 포터"] for n in range(1, 60)}
+    texts[21] = ["제3장 경쟁전락의 이해 21"]
+    assert not md.band_is_content([10, 15, 21, 30, 41, 50], _band(texts), 60)
+
+
+def test_page_numbers_only_band_is_not_content():
+    texts = {n: [f"- {n} -"] for n in range(1, 60)}
+    assert not md.band_is_content([10, 20, 30, 40], _band(texts), 60)
+
+
+def test_subhead_under_running_title_is_content():
+    subs = {10: "만남이 바뀌는 때", 20: "혼자 걷는 연습", 30: "책장을 비우다"}
+    texts = {n: ["인생관을 바꿔라"] + ([subs[n]] if n in subs else []) for n in range(1, 40)}
+    assert md.band_is_content([10, 20, 30], _band(texts), 40)
+
+
+def test_two_page_section_title_is_content():
+    """절 하나가 두 쪽 — 같은 제목이 이웃 한 쪽에만 있다."""
+    heads = ["aware of", "worried about", "going to", "have you ever", "it is time", "why dont we"]
+    texts = {2 * i + k: [f"PATTERN {i} {heads[i % 6]}"] for i in range(30) for k in (1, 2)}
+    assert md.band_is_content([11, 21, 31, 41], _band(texts), 60)
+
+
+def test_viewer_menu_band_is_not_content():
+    """화면 메뉴 아이콘은 쪽마다 다른 글자로 읽히지만 자리가 같다(네인생우습지않다)."""
+    reads = ["내 시개", "내서자", "UD 시재", "네 시체", "니 시제", "내 사게", "나 서재"]
+    band = lambda n: [(reads[n % 7], 0.10 + 0.002 * (n % 3), 0.18)]
+    assert not md.band_is_content([19, 36, 52, 69], band, 90)
+
+
+def test_band_viewer_menu_missed_on_some_pages_is_not_content():
+    """뷰어 메뉴 글자는 쪽마다 다르게 깨져 읽히고 몇 쪽에서는 아예 안 읽힌다 — 자리가 같으면 메뉴다(네인생우습지않다)."""
+    from core.margin_detector import band_is_content
+    garble = "가나다라마바사아자차카타파하"
+    sample = [20, 40, 60, 80, 100, 120]
+
+    def lines_of(n):
+        if n not in sample and n % 2:                      # 이웃 쪽 절반은 메뉴를 못 읽었다
+            return []
+        return [(garble[n % 14] * 2 + garble[(n * 5) % 14], 0.0696, 0.1690)]
+    assert not band_is_content(sample, lines_of, 200)
+
+
+def test_band_titles_with_different_widths_stay_content():
+    from core.margin_detector import band_is_content
+    words = ["사랑의 기술", "내 인생의 모티브는 무엇일까", "돈", "오래된 편지를 꺼내며", "길 위에서", "다시 시작하는 아침의 다짐"]
+    sample = [20, 40, 60, 80, 100, 120]
+
+    def lines_of(n):
+        w = words[(n // 20 + n) % 6] + "가나다라마바"[n % 6] * 2
+        return [(w, 0.1, 0.1 + 0.03 * len(w))]
+    assert band_is_content(sample, lines_of, 200)

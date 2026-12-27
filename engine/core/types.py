@@ -27,6 +27,8 @@ class OCRResult:
     engine: OCREngine
     page_num: int = 1
     has_jamo_split: bool = False
+    heads: dict | None = None     # 쪽 모양으로 본 제목 후보 — core.page_heads
+    side_blocks: list = field(default_factory=list)      # 본문과 따로 놓인 글 [(주|글, 문단들)] — core.side_blocks
 
 
 @dataclass
@@ -66,6 +68,7 @@ class PageResult:
     review_reason: str = ""       # 검토 필요 사유
     is_blank: bool = False        # 빈 페이지 감지 → OCR 건너뜀
     blank_reason: str = ""        # 빈 페이지 감지 이유
+    heads: dict | None = None     # 쪽 모양으로 본 제목 후보(R-25) — 책 전체를 본 뒤 뼈대를 정한다
 
 
 @dataclass

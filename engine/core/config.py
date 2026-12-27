@@ -249,6 +249,11 @@ def get_default_dpi() -> int:
         return 200
 
 
+def get_proofread() -> bool:
+    """정제 뒤 여러 판독 대조 교정(ocr_gradio._proofread)을 할지. config 에 "proofread": false 를 적으면 끈다."""
+    return bool(load().get("proofread", True))
+
+
 # ── 문서 정제(교정) 단계 게터 ─────────────────────────────────────────────────
 
 def get_enable_cleanup() -> bool:

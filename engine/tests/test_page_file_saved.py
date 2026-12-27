@@ -116,3 +116,76 @@ def test_refine_returns_cleaned_text_and_md_and_reports_progress():
     assert "첫 쪽 본문은 여기서 끝난다." in text                         # 쪽 경계에서 잘린 문장을 이었다
     assert md.startswith("> **문서 정보**") and "책.pdf" in md
     assert chunks and crep["chunks"] >= 1 and note == ""
+
+
+# ── 정제 끝의 대조 교정(띄어쓰기·빠진 부호·글자) — 있는 도구 tools/md_proof 를 1차가 부른다(2026-12-27) ──
+
+_READ = "사람은 저마다 다른 까닭으로 움직이며 그 까닭을 스스로 알지 못할 때도 많습니다."
+
+
+def _proofread(texts, reads=None, engine=OCREngine.RAPIDOCR, pdf="책.pdf"):
+    from pathlib import Path
+    logs = []
+    gen = ocr_gradio._proofread(Path(pdf), [PageResult(1, "글", "글", engine, 95.0)], texts, logs, reads)
+    try:
+        while True:
+            next(gen)
+    except StopIteration as stop:
+        return *stop.value, logs
+
+
+@pytest.fixture
+def reader(monkeypatch):
+    from core import config
+    from tools import md_proof
+    calls = []
+    monkeypatch.setattr(config, "get_proofread", lambda: True)
+    monkeypatch.setattr(md_proof, "available", lambda: True)
+    monkeypatch.setattr(md_proof, "read_pages", lambda pdf, saved, stop: calls.append(pdf) or
+                        {"1": {str(w): [_READ] for w in md_proof.WIDTHS}})
+    return calls
+
+
+def test_proofread_fixes_spacing_and_lost_period(reader):
+    from core import spacing
+    if not spacing.is_available():
+        pytest.skip("Kiwi 없음")
+    glued = "사람은 저마다 다른까닭으로 움직이며 그 까닭을 스스로 알지 못할때도 많습니다"
+    head = f"# 제목은 그대로{chr(10)}{chr(10)}"
+    (txt, md), reads, logs = _proofread((f"[p.1]{chr(10)}{glued}", f"[p.1]{chr(10)}{head}{glued}"))
+    assert _READ in txt and head + _READ in md and "띄어쓰기 2곳" in logs[-1]
+    _proofread((txt, md), reads)              # '검토 필요 쪽 다시 읽기'는 판독을 다시 쓴다
+    assert len(reader) == 1
+
+
+def test_proofread_keeps_text_when_it_cannot_help(reader, monkeypatch):
+    from tools import md_proof
+    same = ("[p.1]\n그대로 둘 글입니다", None)
+    assert _proofread(same, engine=OCREngine.GEMINI)[0] == same and not reader      # Vision 이 읽은 쪽은 문자 인식보다 정확하다
+    assert _proofread(same, pdf="그림.png")[0] == same and not reader
+    monkeypatch.setattr(md_proof, "damage", lambda *a: ["교정 뒤 제목 달라짐"])
+    texts, _, logs = _proofread(same)
+    assert texts == same and "되돌림" in logs[-1]
+    monkeypatch.setattr(md_proof, "read_pages", lambda *a: 1 / 0)
+    texts, _, logs = _proofread(same)
+    assert texts == same and "정제본 그대로" in logs[-1]
+
+
+def test_proofread_stops_reading_when_the_run_is_stopped(reader, monkeypatch):
+    import threading
+    import time as clock
+    from pathlib import Path
+    from tools import md_proof
+    began, ended = threading.Event(), threading.Event()
+
+    def slow(pdf, saved, stop):
+        began.set()
+        while not stop.exists():
+            clock.sleep(.01)
+        ended.set()
+    monkeypatch.setattr(md_proof, "read_pages", slow)
+    gen = ocr_gradio._proofread(Path("책.pdf"), [PageResult(1, "글", "글", OCREngine.RAPIDOCR, 95.0)], ("[p.1]\n글입니다", None), [])
+    next(gen)
+    assert began.wait(30)
+    gen.close()
+    assert ended.wait(30)

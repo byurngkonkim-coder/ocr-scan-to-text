@@ -11,10 +11,11 @@ import time
 import tempfile
 import threading
 import unicodedata
-from collections import deque
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
+from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout, wait
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 try:
     import gradio as gr
@@ -32,9 +33,10 @@ from core import remake_md, page_store, figure_enrich, layout_detect, object_pla
 from core import config, usage_tracker, blank_detector, storage_manager
 from core import text_cleaner
 from core import pdf_text_layer
-from tools import agy_enrich
+from tools import agy_enrich, md_proof
 from core import margin_detector
-from core import noise_rules, toc_headings, page_marks, notebooklm
+from core import hanja_gloss, number_spacing, page_heads, punct_spacing, side_blocks, spacing
+from core import noise_rules, para_flow, toc_ebook, toc_headings, page_marks, notebooklm
 import batch_runner
 from core.types import FileResult, OutputFormat, PageResult, OCREngine
 
@@ -437,6 +439,32 @@ def _result_files(path: Path | None) -> list[str] | str | None:
     return str(path)
 
 
+def _read_toc(originals: list[str], raws: list[str]) -> tuple[list[dict], list[int], list[str], dict]:
+    """차례를 읽고 본문 제목을 표시한다 — (차례 항목, 차례 쪽 자리, 제목을 표시한 쪽 글, 통계). 없으면 항목이 [].
+    순서: ① 번호형 전자책 차례('001 제목') ② 쪽번호 있는 차례(toc_headings) ③ 쪽번호 없는 전자책 차례(R-20).
+    ①·③은 머리글을 떼기 전 원문(originals)에서 읽는다 — 되풀이되는 차례 줄('PART 1.')을 머리글로 보고 지운다."""
+    stats: dict = {}
+    entries, idx = toc_ebook.extract_serial(originals)
+    if entries:
+        marked = toc_ebook.mark_serial(raws, entries, idx, stats)
+        if toc_ebook.good_enough(stats, entries):
+            return entries, idx, marked, stats
+    for read, src in ((toc_headings.extract_toc_text, raws), (toc_ebook.extract_titled, originals)):
+        entries, idx = read(src)
+        if not entries:
+            continue
+        toc_ebook.body_spacing(entries, raws, idx)
+        toc_ebook.tidy_titles(entries)
+        stats = {}
+        if read is toc_ebook.extract_titled:
+            marked = toc_ebook.mark_titled(text_cleaner.mark_headings, raws, entries, idx, stats)
+        else:
+            marked = text_cleaner.mark_headings(raws, entries, idx, stats)   # 표 자리 표지를 제목에 묶지 않게 보호
+        if read is toc_headings.extract_toc_text or toc_ebook.good_enough(stats, entries):
+            return entries, idx, marked, stats
+    return [], [], raws, {}
+
+
 def _toc_prepass(content_pages: list[PageResult]) -> tuple[list[str], dict | None]:
     """정제 전 차례 기준 장·절 정비 — (정제에 넣을 쪽 글들, iter_clean 의 toc 인자).
 
@@ -449,11 +477,14 @@ def _toc_prepass(content_pages: list[PageResult]) -> tuple[list[str], dict | Non
     # 쪽 머리글('I.자신의 길을 찾는다 17')을 먼저 뗀다 — 남아 있으면 장 제목이 그 줄에 먼저 붙는다(정제가 할 일을 앞당김)
     raws = text_cleaner.strip_running_headers([p.raw_text or "" for p in content_pages])
     raws, _ = noise_rules.strip_fuzzy_headers(raws)
-    entries, toc_idx = toc_headings.extract_toc_text(raws)
+    entries, toc_idx, marked, stats = _read_toc([p.raw_text or "" for p in content_pages], raws)
+    from_toc, note = len(entries), None
+    marked, entries = page_heads.apply(marked, [p.heads for p in content_pages], entries, set(toc_idx))   # 뼈대(R-25)
     if not entries:
         return texts, None
-    stats: dict = {}
-    marked = text_cleaner.mark_headings(raws, entries, toc_idx, stats)   # 표 자리 표지를 제목에 묶지 않게 보호
+    if len(entries) > from_toc:
+        note = (f"차례 {from_toc}개에 쪽 모양으로 찾은 소제목 {len(entries) - from_toc}개를 더함" if from_toc
+                else f"차례 쪽이 없어 글자 크기와 자리로 제목 {len(entries)}개를 찾아 차례를 세움")
     for i, (p, before, after) in enumerate(zip(content_pages, raws, marked)):
         if after == before and i not in toc_idx:
             continue
@@ -462,7 +493,7 @@ def _toc_prepass(content_pages: list[PageResult]) -> tuple[list[str], dict | Non
             continue
         # 쪽 교정은 '#' 을 지운다 — 제목 줄은 그대로 두고 그 사이 본문 덩어리만 교정한다
         texts[i] = text_cleaner.keep_headings(lambda t, p=p: _recorrect(t, p), after)
-    return texts, {"entries": entries, "stats": stats}
+    return texts, {"entries": entries, "stats": stats, "note": note}
 
 
 def _recorrect(text: str, page: PageResult, llm_correct: bool = False, llm_budget: int = 0) -> str:
@@ -518,6 +549,9 @@ def _refine(pages: list[PageResult], front_matter: bool, out_fmt: OutputFormat, 
         # 장절 책(성경)은 줄 잇기 전 원문 줄로 장·절을 세운다(R-15) — 디지털 PDF 만
         raw_pages=[p.raw_text for p in content_pages] if source == "digital" else None,
         toc=toc,
+        # 차례가 없는 책 — 줄 잇기 전 원문에서 장 표제 쪽의 여러 줄 제목을 읽어 둔다
+        plates=None if toc else text_cleaner.plate_titles([p.raw_text or "" for p in content_pages]),
+        flow=para_flow.read_flow([p.raw_text or "" for p in content_pages]) if source == "scan" else None,
     )
     try:
         while True:
@@ -566,7 +600,65 @@ def _correct_pages(pages: list[PageResult], llm_correct: bool = False, llm_budge
 
 
 _NAME_STAMP_RE = re.compile(r'^\d{8}_\d{6}_')                     # 02_결과 시각 접두
-_NAME_TAIL_RE = re.compile(r'^(?:\d{8}|원문|미완|OCR중|정제중|정제완료|기울기 보정)$')   # 파일명 끝의 날짜·상태 칸
+_NAME_TAIL_RE = re.compile(r'^(?:\d{8}|원문|미완|OCR중|정제중|정제완료|기울기 보정|v\d+)$')   # 파일명 끝의 날짜·상태·판 번호 칸
+
+
+_PROOF_LOCK = threading.Lock()     # 문자 인식을 네 개씩 돌린다 — 여러 책을 함께 처리할 때 겹치지 않게
+
+
+def _proofread(pdf: Path, pages: list[PageResult], texts: tuple[str | None, str | None], logs: list[str],
+               reads: dict | None = None):
+    """정제가 끝난 글의 띄어쓰기·빠진 문장부호·잘못 읽은 글자를 바로잡는다 — 윈도우 문자 인식으로 같은 쪽을 한 번 더 읽어
+    둘 이상이 같고 문장도 나아질 때만(tools/md_proof, 무료·외부 전송 없음). 쪽 표지 [p.N] 로 쪽을 맞추므로 맨 끝에 한다.
+    RapidOCR 로 읽은 쪽만 — Vision·내장 글자는 문자 인식보다 정확하다. 못 하면 받은 글 그대로.
+    제너레이터: 기다리는 동안 값 없이 내고, 끝나면 (고친 글들, 판독 — 다시 쓸 때 reads 로)을 돌려준다."""
+    mine = {str(p.page_num) for p in pages if p.engine == OCREngine.RAPIDOCR and not p.is_blank}
+    if not mine or not any(texts) or pdf.suffix.lower() != ".pdf" or not config.get_proofread():
+        return texts, reads
+    stop = threading.Event()
+    pool = ThreadPoolExecutor(1)
+
+    def read():
+        while not _PROOF_LOCK.acquire(timeout=1):
+            if stop.is_set():
+                return None
+        try:
+            if stop.is_set() or not md_proof.available():
+                return None
+            with tempfile.TemporaryDirectory(prefix="ocr_proof_", ignore_cleanup_errors=True) as tmp:
+                return md_proof.read_pages(pdf, Path(tmp) / "read.json", SimpleNamespace(exists=stop.is_set))
+        finally:
+            _PROOF_LOCK.release()
+    try:
+        if reads is None:
+            job = pool.submit(read)
+            while not job.done():
+                yield
+                wait([job], timeout=1)
+            reads = job.result()
+        if not reads:
+            logs.append("  ⚠ 띄어쓰기·맞춤법 대조 교정을 건너뜀 — 윈도우 한국어 문자 인식을 쓸 수 없음")
+            return texts, None
+        use = {n: r for n, r in reads.items() if n in mine}
+        out, last = [], None
+        for text in texts:
+            if not text:
+                out.append(text)
+                continue
+            new, last = md_proof.proof(text, use)
+            if why := md_proof.damage(text, new, last):
+                logs.append(f"  ⚠ 띄어쓰기·맞춤법 대조 교정을 되돌림 — {'; '.join(why)}")
+                return texts, reads
+            out.append(new)
+        n = Counter(d["종류"] for d in last["done"])
+        logs.append(f"  ✍ 같은 쪽을 한 번 더 읽어 띄어쓰기 {last['spaces']}곳·빠진 부호 {n['부호']}곳·글자 {n['글자']}곳 바로잡음")
+        return tuple(out), reads
+    except Exception as e:     # 교정 때문에 결과를 잃지 않게
+        logs.append(f"  ⚠ 띄어쓰기·맞춤법 대조 교정 실패 — 정제본 그대로 저장 ({type(e).__name__}: {e})")
+        return texts, reads
+    finally:
+        stop.set()             # 중단(제너레이터 close) — 읽던 묶음까지만
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 def _book_name(file_name: str, front: str = "") -> tuple[str, str]:
@@ -576,6 +668,10 @@ def _book_name(file_name: str, front: str = "") -> tuple[str, str]:
     parts = _NAME_STAMP_RE.sub("", Path(file_name).stem).split("_")
     while len(parts) > 1 and _NAME_TAIL_RE.match(parts[-1].strip()):
         parts.pop()
+    if len(parts) > 1 and re.fullmatch(r'\d{8}', parts[0]):   # '20261225_내인생의책_공병호_v01'(동영상을PDF로) — 저자가 'v01' 로 나왔다
+        parts.pop(0)
+    if len(parts) > 1 and parts[-1].isdigit():                # '…잠언3000_2' — 나눈 책의 번호이지 저자가 아니다
+        return " ".join(parts), ""
     if len(parts) == 2 and front:
         flat, first = re.sub(r'\s+', '', front), re.sub(r'\s+', '', parts[0])
         if first and (first + "지음" in flat or "지은이" + first in flat):
@@ -1010,7 +1106,7 @@ def _ckpt_chunk(p: PageResult) -> str:
     if raw:
         chunk += "\n" + _CKPT_RAW + json.dumps(
             {"raw_text": p.raw_text, "engine": p.engine.value, "confidence": p.confidence,
-             "needs_review": p.needs_review, "review_reason": p.review_reason}, ensure_ascii=False)
+             "needs_review": p.needs_review, "review_reason": p.review_reason, "heads": p.heads}, ensure_ascii=False)
     return chunk
 
 
@@ -1041,7 +1137,8 @@ def _resume_pages(stem: str) -> tuple[list[PageResult], Path | None]:
             t = raw[0]["raw_text"]
             p = PageResult(page_num=n, raw_text=t, corrected_text="", engine=OCREngine(raw[0]["engine"]),
                            confidence=raw[0]["confidence"], figures=figs[0] if figs else [],
-                           needs_review=raw[0]["needs_review"], review_reason=raw[0]["review_reason"])
+                           needs_review=raw[0]["needs_review"], review_reason=raw[0]["review_reason"],
+                           heads=raw[0].get("heads"))
         else:
             p = PageResult(page_num=n, raw_text=t, corrected_text=t, engine=OCREngine.RESTORED,
                            confidence=0.0, figures=figs[0] if figs else [],
@@ -1175,7 +1272,7 @@ def _process_page(image, page_num: int, lang: str,
 
     # RapidOCR 이 실패하면 신뢰도 0 결과가 와서 아래 저신뢰 흐름(Vision 폴백·검토 필요)을 탄다
     # 한글 교정기는 _finalize 에서 1번만 — 두 번 돌리면 띄어쓰기를 다시 붙이기도 한다
-    ocr_result  = rapidocr_engine.smart_run(processed, default_lang=lang, fast=quick, refine=False,
+    ocr_result  = rapidocr_engine.smart_run(processed, default_lang=lang, fast=quick, refine=False, lift_blocks=True,
                                             anchors=anchors)
     low_quality = ocr_result.confidence < config.get_confidence_threshold() or ocr_result.has_jamo_split
 
@@ -1226,6 +1323,24 @@ def _object_ids(image, page_num: int, logs: list[str]) -> tuple[list[str], list[
             [(o["box"][1], figure_detector.table_token(page_num, 100 + k)) for k, o in enumerate(found, 1)])
 
 
+def _side_blocks(ocr_result, page_num: int) -> tuple[str, list[str]]:
+    """본문과 따로 놓인 글(R-24) → (쪽 번호를 넣은 본문, 자리표시). 표 자리 표지의 길을 그대로 쓴다.
+    표지 안의 글은 책 단위 정제를 거치지 않으므로 여기서 교정·띄어쓰기를 마친다."""
+    def fix(t: str) -> str:
+        t = hanja_gloss.drop_stray(t, ocr_result.text + t)
+        t = hanja_gloss.tidy(_correct_text(t, ocr_result.engine.value, False, 0))[0]
+        for f in (spacing.fix_spacing, punct_spacing.fix_punct_spacing, number_spacing.fix_number_spacing):
+            t = f(t)[0]
+        return " ".join(t.split())
+    text, out = ocr_result.text, []
+    for k, (kind, paras) in enumerate(getattr(ocr_result, "side_blocks", None) or []):
+        no = side_blocks.FIRST_NO + k
+        text = text.replace(figure_detector.table_token(0, no), figure_detector.table_token(page_num, no))
+        done = [fix(p) or p for p in paras]              # 교정이 글을 통째로 지우면 읽은 그대로
+        out.append(f"[표 {no}]\n{side_blocks.render(kind, done)}")
+    return text, out
+
+
 def _finalize(ocr_result, page_num: int, placeholders: list[str],
               llm_correct: bool, llm_budget: int,
               needs_review: bool = False, review_reason: str = "", correct: bool = True) -> PageResult:
@@ -1242,14 +1357,17 @@ def _finalize(ocr_result, page_num: int, placeholders: list[str],
 
     correct=False 면 판독 원문만 담는다(교정본은 빈 글) — 교정은 다 읽은 뒤 _correct_pages 가 같은 체인으로 한다.
     """
+    text, blocks = _side_blocks(ocr_result, page_num)
+    placeholders = [f for f in placeholders if not side_blocks.is_block(f)] + blocks
     page = PageResult(
-        page_num=page_num, raw_text=ocr_result.text, corrected_text="",
+        page_num=page_num, raw_text=text, corrected_text="",
         engine=ocr_result.engine, confidence=ocr_result.confidence,
         figures=placeholders, needs_review=needs_review, review_reason=review_reason,
+        heads=getattr(ocr_result, "heads", None),
     )
     if correct:
         # 표 자리 표지(⟨TABLE:쪽-번호⟩)는 교정·줄 잇기에 넣지 않는다 — 표지 사이 본문 조각만 교정하고 다시 잇는다
-        page.corrected_text = _recorrect(ocr_result.text, page, llm_correct, llm_budget)
+        page.corrected_text = _recorrect(text, page, llm_correct, llm_budget)
     return page
 
 
@@ -2165,6 +2283,7 @@ def _run_ocr(
     # 결과가 있으면 '마커 없는 클린 플레인텍스트'로 저장한다.
     cleaned_text = None
     cleaned_md = None      # .md 짝 — 차례를 찾았으면 맨 앞 차례 목록 + '#' 장·절 제목
+    proof_reads = None     # 대조 교정에 쓴 판독 — '검토 필요 쪽 다시 읽기'가 다시 쓴다
     clean_note = ""
     ckpt = None
     crep: dict = {}
@@ -2190,6 +2309,19 @@ def _run_ocr(
                 )
         except StopIteration as stop:
             cleaned_text, cleaned_md, crep, clean_note = stop.value
+        proof = _proofread(file_path, result.pages, (cleaned_text, cleaned_md), step_logs)
+        try:
+            while True:
+                next(proof)
+                yield (
+                    _progress_html(total, total, "✍ 띄어쓰기·맞춤법 대조 중 — 같은 쪽을 한 번 더 읽음(쪽당 약 1초)", elapsed_str=elapsed()),
+                    _status_text(total, total, 100, step_logs, elapsed()),
+                    "", None, gr.update(visible=False), None,
+                )
+        except StopIteration as stop:
+            (cleaned_text, cleaned_md), proof_reads = stop.value
+        finally:
+            proof.close()
     elif cleanup:
         step_logs.append("  ⚠ 정제 건너뜀 — Ollama 텍스트 모델(exaone3.5) 응답 없음 — Ollama 실행 확인")
 
@@ -2296,7 +2428,7 @@ def _run_ocr(
         if review_count:
             _LAST_REVIEW.update(file=str(file_path), result=result, cleanup=cleanup,
                                 front_matter=front_matter, out_fmt=out_fmt, md_pair=md_pair,
-                                lang=lang, total=total, page_meta=page_meta)
+                                lang=lang, total=total, page_meta=page_meta, proof_reads=proof_reads)
 
     head = (f"⚠ 부분 저장  |  전체 {total}p 중 {start_page - 1 + processed}p까지만 처리 — 다시 처리해 주세요"
             if render_err is not None else "✅ 완료")
@@ -2385,6 +2517,12 @@ def reread_review_pages(file_obj):
                 next(refine)
         except StopIteration as stop:
             text, md = stop.value[:2]
+        proof = _proofread(file_path, result.pages, (text, md), logs, st.get("proof_reads"))
+        try:
+            while True:
+                next(proof)
+        except StopIteration as stop:
+            text, md = stop.value[0]
     out_path = (writer.write_plain(file_path, text, tmp_dir, st["out_fmt"]) if text
                 else writer.write(result, tmp_dir, st["out_fmt"]))     # 정제본이 없으면 쪽 단위 서식으로
     results_path = _publish_to_results(out_path, file_path.stem)

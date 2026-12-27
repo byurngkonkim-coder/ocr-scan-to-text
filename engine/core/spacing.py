@@ -75,7 +75,8 @@ def _word_joints(line: str) -> set[int]:
             k += 1
     toks = _get().tokenize(line)
     return {nos[b.start] for a, b in zip(toks, toks[1:])
-            if not (a.start + a.len == b.start and a.tag in _NOUN_TAGS and b.tag in _NOUN_TAGS)}
+            if b.start < len(nos)            # 줄 끝에 숨은 어미를 줄 길이 자리로 주는 일이 있다(하이퍼포머 — 책 전체 정제가 취소됐다)
+            and not (a.start + a.len == b.start and a.tag in _NOUN_TAGS and b.tag in _NOUN_TAGS)}
 
 
 def _merge(orig: str, spaced: str, allowed: set[int] | None = None) -> tuple[str, int]:

@@ -29,6 +29,8 @@ import threading
 
 import numpy as np
 
+from core import hanja_gloss
+
 logger = logging.getLogger(__name__)
 
 TEXT_SCORE = 0.5      # RapidOCR 기본 줄 점수 문턱 — 이보다 낮은 줄은 예전처럼 버린다
@@ -186,6 +188,95 @@ def _try_gap(img, sure, g0, g1, y0, y1, h, paren, m1, m2, r0, r1):
     return _norm(sa), xa, xb
 
 
+def _read_paired(img, kchars, k, g0, g1, y0, y1, h) -> tuple | None:
+    """괄호 바로 앞 한글을 독음으로 삼아 읽는다('관포지교(' + 管鲍之交 → 管鮑之交).
+
+    독음이 증거라 신뢰도·간체자·日曰 기준으로 버리지 않는다. 덜 읽은 것('환공' 의 公 만)은 자리 폭으로 거른다.
+    """
+    word = ""
+    for c, _, _ in reversed(kchars[:k]):
+        if not _is_hangul(c):
+            break
+        word = c + word
+    ty0, ty1 = _ink_rows(img, g0, g1, y0 - 4, y1 + 4)
+    for m, r0, r1 in ((h, y0 - 4, y1 + 4), (0.5 * h, y0 - 4, y1 + 4), (0.2 * h, ty0, ty1)):
+        seq = [(hanja_gloss.to_traditional(c), x) for c, _, x in _rec(img, g0 - m, r0, g1 + m, r1)
+               if _is_hanja(c) and g0 - 0.2 * h <= x <= g1 + 0.2 * h]
+        s, n = "".join(c for c, _ in seq), len(seq)
+        if not n or n > len(word):
+            continue
+        s = "".join(_by_sound(c, w) for c, w in zip(s, word[-n:]))
+        hit = hanja_gloss.agree(word[-n:], s)
+        xa, xb = seq[0][1], seq[-1][1]
+        step = (xb - xa) / (n - 1) if n > 1 else 0.8 * h
+        if (hit == n or n >= 3 and hit == n - 1) and all(_ks(c) for c in s) \
+                and xa - g0 <= 1.4 * step and g1 - xb <= 1.4 * step:
+            return s, xa, xb
+    return None
+
+
+def _by_sound(c: str, sound: str) -> str:
+    """서로 헷갈리는 日·曰 은 독음으로 가른다."""
+    return {"왈": "曰", "일": "日"}.get(sound, c) if c in CONFUSABLE else c
+
+
+def _read_verse(img, kchars, box, below, h) -> str | None:
+    """한문 원문 줄을 바로 아래 작은 독음 줄로 확인하며 읽는다.
+
+    below: 독음 글자 [(글자, x)]. 독음 글자 바로 위 한자만 받고 현토('하며')는 한글 모델 것을 쓴다.
+    """
+    x0, y0, x1, y1 = box
+    seq = [(hanja_gloss.to_traditional(c), s, x) for c, s, x in _rec(img, x0 - 4, y0 - 4, x1 + 4, y1 + 4)]
+    out, hit, used = [], 0, set()
+    for sound, gx in below:
+        near = [(abs(x - gx), i) for i, (c, _, x) in enumerate(seq) if _is_hanja(c) and i not in used and abs(x - gx) < 0.9 * h]
+        good = [t for t in near if hanja_gloss.reads(_by_sound(seq[t[1]][0], sound), sound)]
+        if not (good or near):
+            continue
+        d, i = min(good or near)
+        c, s, x = seq[i]
+        if good or (d < 0.4 * h and s >= MIN_CONF and _ks(c) and c not in CONFUSABLE):
+            used.add(i); out.append((x, _by_sound(c, sound))); hit += bool(good)
+    if hit < 2 or hit < 0.6 * len(below):
+        return None
+    # 독음이 안 붙은 자리의 한자는 또렷하고 한글(현토) 자리가 아닐 때만
+    hangul = [(a + b) / 2 for c, s, (a, _, b, _) in kchars if _is_hangul(c) and s >= TEXT_SCORE]
+    out += [(x, c) for i, (c, s, x) in enumerate(seq) if i not in used and _is_hanja(c) and s >= MIN_CONF and _ks(c)
+            and c not in CONFUSABLE and all(abs(x - k) > 0.6 * h for k in hangul)
+            and all(abs(x - k) > 0.5 * h for k, _ in out)]
+    han = [x for x, _ in out]
+    out += [(x, c) for c, _, x in seq if c in HPUNCT and all(abs(x - k) > 0.3 * h for k in hangul)]
+    out += [((a + b) / 2, c) for c, s, (a, _, b, _) in kchars
+            if (_is_hangul(c) and s >= TEXT_SCORE or c in "?!") and all(abs((a + b) / 2 - x) > 0.4 * h for x in han)]
+    line, prev = "", None
+    for x, c in sorted(out):
+        if prev and _is_hanja(c) and (not _is_hanja(prev[1]) or x - prev[0] > 1.7 * h):
+            line += " "
+        line += c
+        prev = (x, c)
+    return _norm(line.replace("。", ".").replace("．", "."))
+
+
+def _verse_glosses(result, words) -> dict[int, list[int]]:
+    """원문 줄 번호 → 바로 아래 작은 독음 줄 번호들(한글뿐이고 글자가 눈에 띄게 작다)."""
+    ext = [_ext(b) for b in result.boxes]
+    mid = [(b + d) / 2 for _, b, _, d in ext]
+    small = [j for j, t in enumerate(result.txts)
+             if re.fullmatch(r"[가-힣\s.,]{2,}", str(t)) and j < len(words) and words[j]]
+    out: dict[int, list[int]] = {}
+    for j in small:
+        a0, b0, a1, b1 = ext[j]
+        up = [i for i, (x0, y0, x1, y1) in enumerate(ext)
+              if i != j and 0.5 * (y1 - y0) < mid[j] - mid[i] < 1.5 * (y1 - y0)
+              and x0 - (y1 - y0) <= a0 and a1 <= x1 + 2 * (y1 - y0) and (b1 - b0) < 0.85 * (y1 - y0)]
+        if up:
+            i = max(up, key=lambda i: mid[i])
+            # 같은 높이에 나란히 놓인 토막은 상자 높이가 들쭉날쭉해도 한 독음 줄이다
+            row = [k for k in small if k != i and abs(mid[k] - mid[j]) < 0.5 * (b1 - b0)]
+            out[i] = sorted(set(out.get(i, [])) | set(row))
+    return out
+
+
 def _merge(txt: str, kchars, adds, drop=()) -> str | None:
     """한글 줄에 한자를 x 위치대로 끼워 넣고, 한자 자리에 한글 모델이 낸 잡음 글자('-'·'+')는 지운다.
 
@@ -290,8 +381,28 @@ def fill(img: np.ndarray, result) -> tuple[list[str], list, list[float]]:
     """
     lines, boxes, scores = [], [], []
     words = getattr(result, "word_results", None) or ()
+    glosses = _verse_glosses(result, words) if words else {}
+    verses, done = {}, set()                    # 원문 줄 → '원문 (독음)', 이미 붙인 독음 줄
+    for i, js in glosses.items():
+        try:
+            js = sorted(js, key=lambda j: _ext(result.boxes[j])[0])
+            box = _ext(result.boxes[i])
+            below = [(c, (a + b) / 2) for j in js for c, _, q in words[j] if _is_hangul(c) for a, _, b, _ in [_ext(q)]]
+            kchars = [(c, float(s), _ext(b)) for c, s, b in words[i]] if i < len(words) and words[i] else []
+            verse = _read_verse(img, kchars, box, below, box[3] - box[1])
+        except Exception as e:  # noqa: BLE001 — 실패하면 예전 방식으로 읽는다
+            logger.debug(f"한문 독음 대조 생략: {e}")
+            continue
+        if verse:
+            verses[i] = f"{verse} ({' '.join(str(result.txts[j]).strip() for j in js)})"
+            done.update(js)
     for i, txt in enumerate(result.txts or ()):
+        if i in done:
+            continue
         txt, score = str(txt).strip(), float(result.scores[i])
+        if i in verses:
+            lines.append(verses[i]); boxes.append(result.boxes[i]); scores.append(score)
+            continue
         x0, y0, x1, y1 = _ext(result.boxes[i])
         h = y1 - y0
         try:
@@ -316,6 +427,9 @@ def fill(img: np.ndarray, result) -> tuple[list[str], list, list[float]]:
                 for g0, g1, paren in gaps:
                     if g1 - g0 > 0.9 * cw or paren:
                         got = _read_gap(img, kchars, g0, g1, y0, y1, h, paren)
+                        if not got and paren:
+                            k = max(i for i, t in enumerate(kchars) if t[0] == "(" and t[2][2] == g0)
+                            got = _read_paired(img, kchars, k, g0, g1, y0, y1, h)
                         if got and not any(abs(got[1] - a[1]) < 1 for a in adds):
                             adds.append(got); spans.append((g0, g1))
                 if len(adds) >= 2:

@@ -12,6 +12,12 @@ import test_figure_enrich as T
 from tools import agy_enrich
 
 
+@pytest.fixture(autouse=True)
+def _keep_cache_dir(monkeypatch):
+    """set_cache 가 바꾼 보관 폴더를 되돌린다 — 남으면 뒤의 시험이 실제 02_결과/_재처리 에 쓴다."""
+    monkeypatch.setattr(agy_enrich.fe, "CACHE_DIR", agy_enrich.fe.CACHE_DIR)
+
+
 def test_bundles_split_one_book_by_size():
     assert agy_enrich.bundles([3, 5, 8, 9, 12], 2) == [[3, 5], [8, 9], [12]]
     assert agy_enrich.bundles([], 10) == []
@@ -320,6 +326,7 @@ def test_long_follow_up_is_split_before_the_app_truncates_it(tmp_path, monkeypat
 def control(tmp_path, monkeypatch):
     monkeypatch.setattr(agy_enrich, "CONTROL", tmp_path / "제어.txt")
     monkeypatch.setattr(agy_enrich, "STATE", tmp_path / "s.json")
+    monkeypatch.setattr(agy_enrich, "ROOT", tmp_path)              # 실행 로그가 실제 _백업 에 빈 파일로 쌓였다
     monkeypatch.setattr(agy_enrich, "_WORKER", True)
     monkeypatch.setattr(agy_enrich, "ready", lambda: "")
     (tmp_path / "x.log").write_text(LOG, encoding="utf-8")

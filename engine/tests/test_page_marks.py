@@ -56,12 +56,56 @@ def test_spacing_and_typo_fixes_still_match():
     assert st["found"] == 2 and "\n[p.2]\n" + _P2 in out
 
 
-def test_mark_goes_after_heading_line():
-    """쪽이 장 제목으로 시작하면 표지는 제목 다음 줄 — 그 장 본문의 쪽이 된다."""
+def test_mark_goes_before_heading_line():
+    """쪽이 장 제목으로 시작하면 표지는 제목 앞 — 뒤에 두면 제목이 앞 쪽 것이 된다(2026-12-27 75권 가운데 45권)."""
     clean = f"{_P1}\n\n# 제2장 지식 사회\n\n{_P3}"
     out, _ = page_marks.mark_pages(clean, [(1, _P1), (2, "제2장 지식 사회\n" + _P3)])
-    assert "# 제2장 지식 사회\n\n[p.2]\n" + _P3 in out
+    assert "[p.2]\n# 제2장 지식 사회\n\n" + _P3 in out
 
+
+def test_mark_goes_before_heading_the_toc_rewrote():
+    """차례가 고쳐 적은 제목은 원문과 글자가 달라도 그 쪽 것이다. 앞 쪽 끝의 제목은 데려오지 않는다."""
+    clean = f"{_P1}\n\n# 제1부 경영의 바탕\n\n## 제2장 지식 사회의 도래\n\n{_P3}"
+    out, _ = page_marks.mark_pages(clean, [(1, _P1 + "\n제1부 경영의 바탕"), (2, "제2잠지식 샤회의 도래\n" + _P3)])
+    assert "# 제1부 경영의 바탕\n\n[p.2]\n## 제2장 지식 사회의 도래" in out
+
+
+def test_toc_page_does_not_jump_to_the_chapter_far_away():
+    """차례 쪽 글이 한참 뒤 본문 제목과 맞아 그 사이 쪽 표지가 모두 빠졌다(156쪽 가운데 98쪽)."""
+    bodies = [f"{n}번째 이야기는 {w} 관한 것이다. {w} 다루는 사람은 {n * 7}가지를 먼저 살펴야 한다. " * 9
+              for n, w in enumerate(("고객을", "시장을", "지식을", "성과를", "조직을", "혁신을", "시간을", "사람을"), 1)]
+    title = "명성을 새롭게 하면 좋은 평판을 얻는다"
+    clean = "\n\n".join(["머리말에 적어 둔 짧은 인사 글입니다.", *bodies[:6], f"## {title}", *bodies[6:]])
+    pages = [(1, "머리말에 적어 둔 짧은 인사 글입니다."), (2, title + "\n조직을 바꾸는 법\n시간을 아끼는 법")]
+    pages += [(n, b) for n, b in enumerate(bodies[:6], 3)] + [(9, title + "\n" + bodies[6]), (10, bodies[7])]
+    out, _ = page_marks.mark_pages(clean, pages)
+    assert re.findall(r'^\[p\.(\d+)\]$', out, re.M) == ["1", "3", "4", "5", "6", "7", "8", "9", "10"]
+    assert f"[p.9]\n## {title}" in out and _strip(out) == clean
+
+
+def test_repeated_guide_line_does_not_decide_the_page():
+    """쪽마다 되풀이되는 안내문은 처음 나온 곳에 맞는다 — 그 쪽에만 있는 글로 자리를 정한다(영어 교재 322쪽)."""
+    guide = "실제 상황에서 대화가 가능하도록 패턴식으로 기본 문장을 되풀이하여 훈련합니다."
+    clean = f"{_P1}\n\n{guide}\n\n{_P2}\n\n{guide}\n\n{_P3}"
+    out, _ = page_marks.mark_pages(clean, [(1, _P1 + "\n" + guide + "\n" + _P2), (2, guide + "\n" + _P3)])
+    assert out.endswith(f"{_P2}\n\n[p.2]\n{guide}\n\n{_P3}")
+
+
+def test_removed_page_head_does_not_pull_mark_into_previous_page():
+    """쪽 첫 줄(머리글)이 정제에서 지워졌으면 그만큼 앞 쪽 끝으로 끌려가지 않는다."""
+    clean = f"{_P1}\n\n{_P2}"
+    out, _ = page_marks.mark_pages(clean, [(1, _P1), (2, "제삼부 경영의 새로운 바탕과 질서 이야기\n" + _P2)])
+    assert out == f"[p.1]\n{_P1}\n\n[p.2]\n{_P2}"
+
+
+def test_mark_stays_out_of_the_place_kept_for_a_figure():
+    """표·도식을 채울 자리 안에 쪽 표지가 들어가면 채울 때 함께 지워진다. 그 쪽의 표면 표지 뒤에 온다."""
+    spot = "<!-- 도식 p2-1 -->\n<!-- /도식 p2-1 -->"
+    out, _ = page_marks.mark_pages(f"{_P1}\n\n{spot}\n\n{_P2}", [(1, _P1), (2, "⟨TABLE:2-1⟩\n" + _P2)])
+    assert f"[p.2]\n{spot}\n\n{_P2}" in out
+    full = spot.replace("\n", "\n| 가 | 나 |\n| --- | --- |\n")
+    out, _ = page_marks.mark_pages(f"{_P1}\n\n{full}\n\n{_P2}", [(1, _P1), (2, "⟨TABLE:2-1⟩\n" + _P2)])
+    assert f"[p.2]\n{full}\n\n{_P2}" in out
 
 def test_page_turning_inside_heading_keeps_heading_whole():
     """쪽이 제목 줄 중간에서 바뀌어도 제목을 끊지 않는다 — 제목 속 '?' 는 문장 끝이 아니다
@@ -101,6 +145,9 @@ def test_book_name_from_filename():
     assert ocr_gradio._book_name("2천년의강의_사마천의생각경영법_김원중.pdf") == ("2천년의강의 사마천의생각경영법", "김원중")
     assert ocr_gradio._book_name("BCG의6가지성공전략_원문.pdf") == ("BCG의6가지성공전략", "")
     assert ocr_gradio._book_name("GameTheory.pdf") == ("GameTheory", "")
+    # 동영상을PDF로 가 만드는 이름 — 앞 날짜·뒤 판 번호는 제목·저자가 아니다(2026-12-26)
+    assert ocr_gradio._book_name("20261225_내인생의책_공병호_v01.pdf") == ("내인생의책", "공병호")
+    assert ocr_gradio._book_name("20261226_내삶을빛내는행복잠언3000_2_v01.pdf") == ("내삶을빛내는행복잠언3000 2", "")
 
 
 def test_book_name_author_first_when_front_text_says_so():
