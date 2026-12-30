@@ -15,8 +15,14 @@ try:
     from pdf2image import convert_from_path, pdfinfo_from_path
     from pdf2image.exceptions import PDFInfoNotInstalledError, PDFPageCountError
     PDF2IMAGE_OK = True
+    _ORIG_CONVERT_FROM_PATH = convert_from_path
+    _ORIG_PDFINFO_FROM_PATH = pdfinfo_from_path
 except ImportError:
     PDF2IMAGE_OK = False
+    convert_from_path = None
+    pdfinfo_from_path = None
+    _ORIG_CONVERT_FROM_PATH = None
+    _ORIG_PDFINFO_FROM_PATH = None
 
 
 DEFAULT_DPI = 200
@@ -129,8 +135,17 @@ def split_pdf(
     _require_pdf2image(pdf_path)
     kwargs = {"dpi": dpi, **_poppler_kwargs(poppler_path)}
     count_pages(pdf_path, poppler_path)      # 못 읽는 PDF 면 여기서 복구 사본이 생긴다
+    src = _source(pdf_path)
+    if poppler_path is None and convert_from_path is _ORIG_CONVERT_FROM_PATH:
+        try:
+            import pymupdf
+            from core import ocr_core
+            with pymupdf.open(str(src)) as doc:
+                return [ocr_core.extract_pdf_page_pil(doc, i, dpi=dpi) for i in range(doc.page_count)]
+        except Exception:
+            pass
     try:
-        return convert_from_path(str(_source(pdf_path)), **kwargs)
+        return convert_from_path(str(src), **kwargs)
     except PDFInfoNotInstalledError:
         raise RuntimeError(
             "Poppler가 설치되어 있지 않거나 PATH에 없습니다.\n"
@@ -163,6 +178,28 @@ def _convert_batch(pdf_path: Path, dpi: int, first: int, last: int, kw: dict) ->
     raise ValueError(f"PDF {first}~{last}쪽을 그리지 못했습니다({_RETRIES}회 시도): {err}")
 
 
+def _try_pymupdf_pages(pdf_path: Path, dpi: int, first: int, last: int) -> Iterator[Image.Image] | None:
+    """PyMuPDF 로 PDF 쪽을 직접 추출한다(단일 전면 이미지는 리샘플링 없이 30~40ms/쪽)."""
+    try:
+        import pymupdf
+        from core import ocr_core
+    except ImportError:
+        return None
+    try:
+        doc = pymupdf.open(str(pdf_path))
+    except Exception:
+        return None
+
+    def _gen() -> Iterator[Image.Image]:
+        try:
+            for p in range(first, last + 1):
+                yield ocr_core.extract_pdf_page_pil(doc, p - 1, dpi=dpi)
+        finally:
+            doc.close()
+
+    return _gen()
+
+
 def iter_pdf_pages(
     pdf_path: str | Path,
     dpi: int = DEFAULT_DPI,
@@ -176,6 +213,7 @@ def iter_pdf_pages(
 
     한 번에 최대 batch_size 페이지만 메모리에 존재 → 수백 페이지 책 스캔도
     메모리 사용량이 일정하게 유지된다 (전 페이지 일괄 렌더 시의 OOM 방지).
+    기본 경로는 PyMuPDF 무재샘플 추출을 우선 사용하고, 실패 시 poppler 로 폴백한다.
 
     Args:
         first_page : 시작 페이지(1부터). 이어서 처리 시 활용.
@@ -190,8 +228,20 @@ def iter_pdf_pages(
     pdf_path = _source(pdf_path)
     last = total if last_page is None else min(last_page, total)
     batch_size = max(1, batch_size)
-
     p = max(1, first_page)
+
+    if poppler_path is None and convert_from_path is _ORIG_CONVERT_FROM_PATH and p <= last:
+        fast_iter = _try_pymupdf_pages(pdf_path, dpi, p, last)
+        if fast_iter is not None:
+            emitted = 0
+            try:
+                for img in fast_iter:
+                    emitted += 1
+                    yield img
+                return
+            except Exception:
+                p += emitted
+
     while p <= last:
         end = min(p + batch_size - 1, last)
         pages = _convert_batch(pdf_path, dpi, p, end, kw)

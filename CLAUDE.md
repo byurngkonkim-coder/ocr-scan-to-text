@@ -24,6 +24,7 @@
 | 한글만 보고 견주거나 세는 규칙은 영문 책에서 빈 글끼리 같아진다 — 영문 책(1Q84·Goals·JesusCEO)도 회귀에 넣고 영문자 손실을 본다 | `reprocess_book.quality` 가 영문자가 많은 책은 영문자로 손실을 잰다(3% 넘으면 종료 코드 2), `tests/test_heading_echo.py::test_english_paragraph_under_english_heading_kept` | 2026-11-07 JesusCEO 꼭지 첫 문단 소실 — 18회 커밋 `c1ba966` 부터 숨어 있었음 |
 | 지우는 규칙(차례 조각·광고·표 교체)을 바꾸면 순차 개선한 책들을 모두 다시 돌린다 | 위 점검 기준값(회귀면 실패) — 책 목록은 `docs/순차개선_기록.md` 회차 | 커밋 `39dab04`·`1177afd`·`8cc8f76`·`b2ae6fe`·`8828a46`, 2026-11-07 MBTI 표 |
 | 시간에 기대는 테스트는 '끝나면 바로 빠져나오는' 대기에 상한을 넉넉히 둔다 | `tests/test_batch_runner.py::_wait_idle`(60초 상한) | 2026-11-07 전체 테스트 2회 거짓 실패 |
+| `engine/core/ocr_core.py` 는 `02_MyOCR`·`03_파일형식변환기_MD` 와 같은 파일 — 이 파일을 고치면 세 사본을 같은 변경에서 맞춘다 | `tests/test_ocr_core.py::test_ocr_core_identical_across_all_three_programs` | 2026-12-30 통합 OCR 고도화(해상도 분리·ORT 튜닝·스레드별 세션·무재샘플 추출·저신뢰 줄 재인식) |
 | `engine/core/toc_headings.py` 는 MyOCR 와 같은 파일 — 이 파일을 고치면 MyOCR 사본도 같은 변경에서 맞춘다. 번호표 같은 보조 처리는 `text_cleaner._strip_label` 처럼 바깥에 둔다 | `tests/test_toc_headings.py::test_shared_module_identical_to_myocr` — 실패를 '원래 있던 실패'로 넘기지 않는다 | 2026-11-06~11-07 매 실행 실패를 8회 넘김 → MyOCR `add3035` 로 맞춤(사용자 허용) |
 | 되풀이되는 말을 배워 지우는 규칙은 쪽이 짧은 책에서 본문을 지운다 — 지운 글을 실제로 뽑아 본다 | `tests/test_fuzzy_header_body.py`(흔한 끝맺음·홀로인 구간은 본문), `noise_rules.DEBUG_LOG` 로 지운 줄 확인 | 2026-12-26 행복잠언3000: 깨진 머리글 제거 39곳이 모두 본문 |
 | 새 정제 규칙은 '그대로 둬야 하는 예'(이름·명사·닫는 따옴표)를 테스트에 함께 넣는다 | 판단 사항 — 강제 장치 없음 | 2026-11-07: '최은경은'·'평가했다'·''조직 '에' 오교정 |

@@ -282,9 +282,33 @@ _cache: dict[tuple, Margins | None] = {}
 _lock = threading.Lock()
 
 
-def _keep_content_bands(p: Path, m: Margins, pages: list[int], total: int) -> None:
+def _open_pdf_reader(p: Path):
+    """단일 PyMuPDF 세션으로 MEASURE_DPI 쪽 이미지를 렌더(반복 poppler 호출 제거). 실패 시 None."""
+    try:
+        import pymupdf
+        return pymupdf.open(str(p))
+    except Exception:
+        return None
+
+
+def _render_measure_page(doc, p: Path, n: int):
+    from core import pdf_splitter
+    if doc is not None:
+        try:
+            import pymupdf
+            zoom = MEASURE_DPI / 72.0
+            pix = doc.load_page(n - 1).get_pixmap(
+                matrix=pymupdf.Matrix(zoom, zoom), colorspace=pymupdf.csRGB, alpha=False
+            )
+            return Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+        except Exception:
+            pass
+    return next(pdf_splitter.iter_pdf_pages(p, dpi=MEASURE_DPI, first_page=n, last_page=n), None)
+
+
+def _keep_content_bands(p: Path, m: Margins, pages: list[int], total: int, doc=None) -> None:
     """띠의 글을 실제로 읽어, 쪽마다 다른 본문(소제목)이면 그 방향은 가리지 않게 m 을 고친다."""
-    from core import pdf_splitter, rapidocr_engine
+    from core import rapidocr_engine
     memo: dict[tuple[str, int], list[tuple[str, float, float]]] = {}
     step = max(1, len(pages) // BAND_PAGES)
     pages = pages[::step][:BAND_PAGES]
@@ -292,7 +316,7 @@ def _keep_content_bands(p: Path, m: Margins, pages: list[int], total: int) -> No
     def reader(side: str):
         def lines_of(n: int) -> list[tuple[str, float, float]]:
             if (side, n) not in memo:
-                img = next(pdf_splitter.iter_pdf_pages(p, dpi=MEASURE_DPI, first_page=n, last_page=n), None)
+                img = _render_measure_page(doc, p, n)
                 if img is None:
                     return []
                 w, h = img.size
@@ -314,26 +338,31 @@ def _keep_content_bands(p: Path, m: Margins, pages: list[int], total: int) -> No
 
 def measure(pdf_path: str | Path, total: int) -> Margins | None:
     """PDF 한 파일의 여백 측정(같은 파일은 한 번만 — 미리보기 뒤 전체 처리에서 다시 쓰지 않음)."""
-    from core import pdf_splitter
     p = Path(pdf_path)
     st = p.stat()
     key = (str(p.resolve()), st.st_mtime, st.st_size)
     with _lock:
         if key in _cache:
             return _cache[key]
-    def boxes_of(n: int) -> list[Box]:
-        img = next(pdf_splitter.iter_pdf_pages(p, dpi=MEASURE_DPI, first_page=n, last_page=n), None)
-        return _detect_boxes(img) if img is not None else []
 
-    pages = sample_pages(total)
-    sampled = {n: boxes_of(n) for n in pages}
-    m = measure_from_boxes(list(sampled.values()), sampled=len(pages))
-    if m is not None and m.active:
-        _keep_content_bands(p, m, pages, total)
-    if m is not None and m.active:
-        # 앞부분(표지·속표지·머리말·목차)은 쪽마다 본다 — 띠에 긴 줄이 걸치면 그 쪽은 가리지 않는다
-        m.skip_pages = frozenset(n for n in range(1, min(pages))
-                                 if front_page_unsafe(boxes_of(n), m))
+    doc = _open_pdf_reader(p)
+    try:
+        def boxes_of(n: int) -> list[Box]:
+            img = _render_measure_page(doc, p, n)
+            return _detect_boxes(img) if img is not None else []
+
+        pages = sample_pages(total)
+        sampled = {n: boxes_of(n) for n in pages}
+        m = measure_from_boxes(list(sampled.values()), sampled=len(pages))
+        if m is not None and m.active:
+            _keep_content_bands(p, m, pages, total, doc=doc)
+        if m is not None and m.active:
+            # 앞부분(표지·속표지·머리말·목차)은 쪽마다 본다 — 띠에 긴 줄이 걸치면 그 쪽은 가리지 않는다
+            m.skip_pages = frozenset(n for n in range(1, min(pages))
+                                     if front_page_unsafe(boxes_of(n), m))
+    finally:
+        if doc is not None:
+            doc.close()
     with _lock:
         _cache[key] = m
     return m

@@ -8,6 +8,7 @@ rapid_table 이 없으면 is_available() 이 False — 호출부가 예전 방�
 """
 from __future__ import annotations
 
+import threading
 from html.parser import HTMLParser
 
 import numpy as np
@@ -16,6 +17,7 @@ from PIL import Image
 from core import rapidocr_engine
 
 _PIPES: dict = {}
+_PIPES_LOCK = threading.Lock()
 
 
 def is_available() -> bool:
@@ -36,22 +38,23 @@ def recognize(image: Image.Image, lang: str = "kor+eng") -> list[list[str]]:
 
 
 def _pipe(lang: str):
-    if lang not in _PIPES:
-        from rapid_table import RapidTable
-        from rapid_table.utils import RapidTableInput
+    with _PIPES_LOCK:
+        if lang not in _PIPES:
+            from rapid_table import RapidTable
+            from rapid_table.utils import RapidTableInput
 
-        pipe = RapidTable(cfg=RapidTableInput(ocr_params=rapidocr_engine.engine_params(lang)))
-        structure = pipe.table_structure
+            pipe = RapidTable(cfg=RapidTableInput(ocr_params=rapidocr_engine.engine_params(lang)))
+            structure = pipe.table_structure
 
-        def aligned_structure(imgs):
-            # 글자 상자를 칸에 짝짓기 전에 칸 상자를 열 기준으로 보정
-            pred_structures, cell_bboxes = structure(imgs)
-            logic = pipe.table_matcher.decode_logic_points(pred_structures)
-            return pred_structures, [_align_cell_boxes(b, l) for b, l in zip(cell_bboxes, logic)]
+            def aligned_structure(imgs):
+                # 글자 상자를 칸에 짝짓기 전에 칸 상자를 열 기준으로 보정
+                pred_structures, cell_bboxes = structure(imgs)
+                logic = pipe.table_matcher.decode_logic_points(pred_structures)
+                return pred_structures, [_align_cell_boxes(b, l) for b, l in zip(cell_bboxes, logic)]
 
-        pipe.table_structure = aligned_structure
-        _PIPES[lang] = pipe
-    return _PIPES[lang]
+            pipe.table_structure = aligned_structure
+            _PIPES[lang] = pipe
+        return _PIPES[lang]
 
 
 def _upscale_if_small(rgb: np.ndarray, min_side: int = 1000, max_scale: float = 4.0) -> np.ndarray:

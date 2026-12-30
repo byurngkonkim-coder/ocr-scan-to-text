@@ -23,8 +23,16 @@ def diagnose(image: Image.Image) -> QualityReport:
 
     blur_score     = _calc_blur(img_cv)
     avg_brightness = _calc_brightness(img_cv)
-    skew_angle     = _calc_skew(img_cv)
-    is_vertical    = _detect_vertical_text(img_cv)
+    # 기울기·세로쓰기 윤곽 분석은 장변 1000px 축소본으로 수행 (2000x3557 기준 10배+ 고속화)
+    long_side = max(h, w)
+    if long_side > 1200:
+        scale = 1000.0 / long_side
+        small = cv2.resize(img_cv, (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+                           interpolation=cv2.INTER_AREA)
+    else:
+        small = img_cv
+    skew_angle     = _calc_skew(small)
+    is_vertical    = _detect_vertical_text(small)
 
     return QualityReport(
         blur_score=blur_score,

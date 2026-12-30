@@ -31,6 +31,8 @@ def _limit_threads(threads: int) -> None:
     프로세스 우선순위는 낮추지 않는다: 다른 OCR 이 도는 PC 에서 36분 동안 10쪽도 못 읽었다(보통 우선순위는 쪽당 9초,
     2026-12-27 실측).
     """
+    import os
+    os.environ["OCR_INTRA_THREADS"] = str(threads)
     logging.disable(logging.WARNING)
     import rapidocr
     real = rapidocr.RapidOCR

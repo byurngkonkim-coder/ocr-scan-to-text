@@ -75,14 +75,27 @@ def _ext(box) -> tuple[float, float, float, float]:
     return float(b[:, 0].min()), float(b[:, 1].min()), float(b[:, 0].max()), float(b[:, 1].max())
 
 
+_CHI_TLS = threading.local()
+
+
 def _chi_engine():
-    """중국어 인식 엔진(지연 로드) — 늘 같은 인자로 부른다(RapidOCR 은 호출 인자를 설정에 남긴다)."""
-    global _CHI
-    with _CHI_LOCK:
-        if _CHI is None:
-            from rapidocr import RapidOCR
-            _CHI = RapidOCR(params={"Global.use_cls": False, "Global.log_level": "error"})
-    return _CHI
+    """스레드 전용 중국어 인식 엔진(지연 로드) — ORT 튜닝 적용."""
+    eng = getattr(_CHI_TLS, "engine", None)
+    if eng is None:
+        from rapidocr import RapidOCR
+        from core import config, ocr_core
+
+        intra = ocr_core.optimal_intra_threads(config.get_parallel_workers())
+        eng = RapidOCR(params={
+            "Global.use_cls": False,
+            "Global.log_level": "error",
+            "EngineConfig.onnxruntime.enable_cpu_mem_arena": True,
+            "EngineConfig.onnxruntime.intra_op_num_threads": intra,
+            "EngineConfig.onnxruntime.inter_op_num_threads": 1,
+            "Rec.rec_batch_num": 16,
+        })
+        _CHI_TLS.engine = eng
+    return eng
 
 
 def _rec(img: np.ndarray, x0, y0, x1, y1) -> list[tuple[str, float, float]]:
