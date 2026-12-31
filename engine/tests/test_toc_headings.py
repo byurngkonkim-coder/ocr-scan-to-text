@@ -1,7 +1,7 @@
 """차례 기준 장·절 정비(toc_headings) — 정제(iter_clean) 연결·줄 잇기 보호·MD/TXT 저장.
 
-toc_headings.py 는 MyOCR(engine/toc_headings.py)와 바이트 그대로 같은 파일이다. 모듈 자체 단위 테스트는
-MyOCR tests/test_book_layout.py 에 있고, 여기서는 01 정제 경로에 붙인 부분을 본다.
+toc_headings.py 는 02_MyOCR(engine/toc_headings.py)와 바이트 그대로 같은 파일이다. 모듈 자체 단위 테스트는
+02_MyOCR tests/test_book_layout.py 에 있고, 여기서는 01 정제 경로에 붙인 부분을 본다.
 """
 import re
 import sys
@@ -170,10 +170,13 @@ def test_keep_headings_applies_only_to_body():
 
 
 def test_shared_module_identical_to_myocr():
-    """MyOCR 과 같은 파일인지 — 한쪽만 고치면 두 프로그램 결과가 갈린다."""
+    """02_MyOCR 과 같은 파일인지 — 한쪽만 고치면 두 프로그램 결과가 갈린다."""
     import hashlib
     mine = Path(toc_headings.__file__).read_bytes()
-    other = Path(__file__).resolve().parents[3] / "MyOCR" / "engine" / "toc_headings.py"
+    ws = Path(__file__).resolve().parents[3]
+    other = ws / "02_MyOCR" / "engine" / "toc_headings.py"
+    if (ws / "02_MyOCR").exists():
+        assert other.exists(), f"02_MyOCR/engine/toc_headings.py not found under {ws}"
     if other.exists():
         assert hashlib.md5(mine.replace(b"\r\n", b"\n")).hexdigest() == \
             hashlib.md5(other.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
