@@ -98,12 +98,12 @@ def shelf(tmp_path, monkeypatch):
     out, src = mb.prepare(tmp_path / "결과"), tmp_path / "책"
     src.mkdir()
     for n, verdict, proofed in (("가.md", "합격", "함"), ("나.md", "합격", "함"), ("다.md", "확인 필요", "함"), ("라.md", "합격", mb.BORN)):
-        md = out / "새MD" / n
-        md.parent.mkdir(exist_ok=True)
+        md = mb.work_md(out, n)
+        md.parent.mkdir(parents=True, exist_ok=True)
         md.write_text(NL.join(["[p.5]", LINE, ""]), encoding="utf-8")
         (src / n).write_text("옛 글", encoding="utf-8")
-        cache = out / "_판독" / f"{n[0]}.교정.json"
-        cache.parent.mkdir(exist_ok=True)
+        cache = mb.work_proof(out, n)
+        cache.parent.mkdir(parents=True, exist_ok=True)
         cache.write_text(mb.json.dumps({"pdf": ["x", 1], "pages": readings(READ, READ, READ)}), encoding="utf-8")
         mb.append_csv(out / mb.LOG, mb.LOG_COLS, {"시각": "2026-12-27 10:00", "MD": n, "MD 폴더": str(src), "판정": verdict, "교정": proofed,
                                                   "고친 글자": 1, "옛 지문": md_swap.sha(src / n), "새 지문": md_swap.sha(md)})
@@ -115,7 +115,7 @@ def shelf(tmp_path, monkeypatch):
 
 
 def body(out, n):
-    return (out / "새MD" / n).read_text(encoding="utf-8")
+    return mb.work_md(out, n).read_text(encoding="utf-8")
 
 
 def test_books_share_one_question_and_lists_are_one_file_each(shelf, monkeypatch):
@@ -160,9 +160,10 @@ def test_book_split_over_questions_waits_for_all_and_two_failures_stop_sending(s
     monkeypatch.setattr(ma, "AT_ONCE", 1)
     two = NL.join(["[p.5]", LINE.replace("사람들", "사람둘"), ""])
     for n in ("가.md", "나.md"):
-        (shelf / "새MD" / n).write_text(two, encoding="utf-8")
+        md = mb.work_md(shelf, n)
+        md.write_text(two, encoding="utf-8")
         row = mb.last_rows(shelf)[f"{shelf.parent / '책'}|{n}"]
-        mb.append_csv(shelf / mb.LOG, mb.LOG_COLS, row | {"새 지문": md_swap.sha(shelf / "새MD" / n)})
+        mb.append_csv(shelf / mb.LOG, mb.LOG_COLS, row | {"새 지문": md_swap.sha(md)})
     asked = []
 
     def fail(items):
@@ -177,10 +178,10 @@ def test_book_split_over_questions_waits_for_all_and_two_failures_stop_sending(s
 
 
 def test_book_changed_after_judging_or_while_asking_is_left_alone(shelf, monkeypatch):
-    (shelf / "새MD" / "가.md").write_text("사람이 고침", encoding="utf-8")
+    mb.work_md(shelf, "가.md").write_text("사람이 고침", encoding="utf-8")
 
     def ask(items):
-        (shelf / "새MD" / "나.md").write_text("그 사이 고침", encoding="utf-8")
+        mb.work_md(shelf, "나.md").write_text("그 사이 고침", encoding="utf-8")
         return set(range(len(items)))
     monkeypatch.setattr(ma, "ask", ask)
     mb.ai_correct(shelf)

@@ -33,6 +33,8 @@ class App:
         root.geometry("900x620")
         root.minsize(720, 480)
         conf = mb.load_settings()
+        if mb.OUT.exists():
+            mb.migrate_legacy(mb.OUT)
         self.md, self.pdf = tk.StringVar(value=conf.get("md_dir", "")), tk.StringVar(value=conf.get("pdf_dir", ""))
         self.count, self.target, self.workers = tk.StringVar(value="5"), tk.StringVar(value="모두"), tk.StringVar(value="1")
         box = ttk.Frame(root, padding=12)
@@ -194,7 +196,8 @@ class App:
         ReplaceDialog(self, rows)
 
     def do_replace(self, names: list[str]) -> None:
-        listing = self.mb.OUT / "_교체할책.txt"
+        listing = self.mb.OUT / self.mb.WORK_DIR / "_교체할책.txt"
+        listing.parent.mkdir(parents=True, exist_ok=True)
         listing.write_text("\n".join(names), encoding="utf-8")
         self.say("\n── 교체 ──")
         self.run(command("교체", self.mb.OUT, 목록=listing))
@@ -248,14 +251,14 @@ class ReplaceDialog:
 
     def show(self, event) -> None:
         if row := self.tree.identify_row(event.y):
-            os.startfile(self.app.mb.OUT / "새MD" / self.names[int(row)])
+            os.startfile(self.app.mb.work_md(self.app.mb.OUT, self.names[int(row)]))
 
     def go(self) -> None:
         names = [self.names[int(i)] for i in self.tree.selection()]
         if not names:
             messagebox.showinfo("고른 책 없음", "교체할 책을 먼저 고르세요.", parent=self.top)
             return
-        if messagebox.askyesno("교체", f"{len(names)}권의 MD 를 새 것으로 바꿉니다.\n옛 MD 는 C: 휴지통에 남습니다. 바꿀까요?", parent=self.top):
+        if messagebox.askyesno("교체", f"{len(names)}권의 MD 를 새 것으로 바꿉니다.\n옛 MD 는 C: 휴지통에 남고, 교체된 책의 작업 파일(새 MD·판독 json·초안)은 자동 정리됩니다. 바꿀까요?", parent=self.top):
             self.top.destroy()
             self.app.do_replace(names)
 

@@ -5,7 +5,7 @@
     venv/Scripts/python.exe -X utf8 tools/md_batch.py 개선 --out 결과폴더 [--권수 10] [--대상 모두|재생성|재판독] [--동시 1]
     venv/Scripts/python.exe -X utf8 tools/md_batch.py AI교정 --out 결과폴더 [--권수 10]      ← 의심 낱말 앞뒤 글이 구글로 나간다
     venv/Scripts/python.exe -X utf8 tools/md_batch.py 교체 --out 결과폴더 --목록 교체할책.txt
-결과폴더: 진단_시각.csv · 점검표.csv · 고친목록.csv · 검토목록.csv · 교체기록.csv · 새MD/ · _책정보/(사람이 넣는 차례) · _책정보_초안/ · _판독/ · _멈춤
+결과폴더: 진단_시각.csv · 점검표.csv · 고친목록.csv · 검토목록.csv · 교체기록.csv · _책정보/(사람이 넣는 차례) · _작업중/(임시 새MD·판독·초안 — 교체 후 자동 정리) · _멈춤
 """
 from __future__ import annotations
 
@@ -36,6 +36,8 @@ OUT = ROOT / "03_MD개선"
 UPLOADS = ENGINE / "storage" / "uploads"
 INFO = ROOT / "02_결과" / "_재처리" / "_책정보"      # OCR 프로그램 재처리 때 사람이 적어 둔 것(읽기만)
 STOP, LOG, SWAPS, FIXES, REVIEWS = "_멈춤", "점검표.csv", "교체기록.csv", "고친목록.csv", "검토목록.csv"
+WORK_DIR = "_작업중"
+_LEGACY_DIRS = ("새MD", "_판독", "_책정보_초안")
 SEC_PAGE, SEC_BOOK, SEC_ALIGN = 18, 90, 180      # 그림으로 읽는 쪽당 · 다시 만들기 책당 · 쪽 맞춤 책당(2026-12-27 실측)
 SEC_AI = 100                                     # AI 교정 책당(질문 1.8개 × 약 150초 ÷ 동시 3개)
 SEC_PROOF = 1                                    # 띄어쓰기·오독 교정 쪽당(한 번 더 읽기)
@@ -64,11 +66,106 @@ REVIEW_COLS = ["책", "횟수", "종류", "지금", "판독", "까닭", "쪽", "
 
 # ── 파일 ─────────────────────────────────────────────────────────────────────
 
+def _rel_stem(rel: str) -> str:
+    return rel[:-3] if rel.lower().endswith(".md") else rel
+
+
+def work_md(out: Path, rel: str) -> Path:
+    return out / WORK_DIR / rel
+
+
+def work_raw(out: Path, rel: str) -> Path:
+    return out / WORK_DIR / f"{_rel_stem(rel)}.json"
+
+
+def work_proof(out: Path, rel: str) -> Path:
+    return out / WORK_DIR / f"{_rel_stem(rel)}.교정.json"
+
+
+def work_draft(out: Path, rel: str) -> Path:
+    return out / WORK_DIR / f"{_rel_stem(rel)}.txt"
+
+
+def _prune_empty(path: Path, stop: Path) -> None:
+    """path 부터 stop 바로 아래까지 빈 폴더만 위로 지운다."""
+    stop_r = stop.resolve()
+    cur = path.resolve()
+    while cur != stop_r and cur.is_relative_to(stop_r):
+        try:
+            if not cur.is_dir() or any(cur.iterdir()):
+                break
+            cur.rmdir()
+        except OSError:
+            break
+        cur = cur.parent
+
+
+def migrate_legacy(out: Path) -> int:
+    """예전 임시 폴더(새MD·_판독·_책정보_초안)의 파일을 _작업중/ 으로 모으고 빈 폴더를 지운다."""
+    moved = 0
+    for legacy_name in _LEGACY_DIRS:
+        legacy = out / legacy_name
+        if not legacy.is_dir():
+            continue
+        dirs: list[Path] = []
+        for root, subdirs, files in os.walk(legacy):
+            root_p = Path(root)
+            dirs.append(root_p)
+            for name in files:
+                src = root_p / name
+                dst = out / WORK_DIR / src.relative_to(legacy)
+                try:
+                    if dst.exists():
+                        src.unlink()
+                    else:
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        src.replace(dst)
+                    moved += 1
+                except OSError:
+                    pass
+        for d in sorted(dirs, key=lambda p: len(p.parts), reverse=True):
+            _prune_empty(d, out)
+    return moved
+
+
+def cleanup_book(out: Path, rel: str) -> tuple[int, list[str]]:
+    """교체가 끝난 책의 임시 작업 파일만 지우고 빈 폴더를 정리한다. → (지운 수, 못 지운 파일명)."""
+    base = _rel_stem(rel)
+    targets = [
+        work_md(out, rel),
+        work_raw(out, rel),
+        out / WORK_DIR / f"{base}.판독중.json",
+        work_proof(out, rel),
+        out / WORK_DIR / f"{base}.교정.tmp",
+        work_draft(out, rel),
+        # 예전 폴더에 남은 파일도 함께 정리
+        out / "새MD" / rel,
+        out / "_판독" / f"{base}.json",
+        out / "_판독" / f"{base}.판독중.json",
+        out / "_판독" / f"{base}.교정.json",
+        out / "_책정보_초안" / f"{Path(rel).name.removesuffix('.md')}.txt",
+    ]
+    removed, locked, parents = 0, [], set()
+    for p in targets:
+        if not p.exists():
+            continue
+        parents.add(p.parent)
+        try:
+            p.unlink()
+            removed += 1
+        except OSError:
+            locked.append(p.name)
+    for d in sorted(parents, key=lambda x: len(x.parts), reverse=True):
+        _prune_empty(d, out)
+    return removed, locked
+
+
 def prepare(out: Path) -> Path:
     """결과 폴더. 책 본문(저작물)이 저장소에 올라가지 않게 .gitignore 를 함께 둔다."""
     out.mkdir(parents=True, exist_ok=True)
     if not (out / ".gitignore").exists():
         (out / ".gitignore").write_text("*\n", encoding="utf-8")
+    migrate_legacy(out)
     return out
 
 
@@ -184,7 +281,7 @@ def _init_diag(pdf_dir: Path, proof: bool = False) -> None:
 
 def raw_file(out: Path, rel: str) -> Path:
     """판독 원문 — 이 도구가 새로 읽은 것이 있으면 그것, 없으면 OCR 프로그램 보관소."""
-    mine = out / "_판독" / Path(rel).with_suffix(".json")
+    mine = work_raw(out, rel)
     return mine if mine.exists() else UPLOADS / f"{Path(rel).name.removesuffix('.md')}_쪽원문.json"
 
 
@@ -286,15 +383,15 @@ def info_file(out: Path, stem: str) -> Path:
     return mine if mine.exists() else INFO / f"{stem}.txt"
 
 
-def write_draft(out: Path, stem: str, md: str, pdf: str, missing: list[str]) -> None:
+def write_draft(out: Path, rel: str, md: str, pdf: str, missing: list[str]) -> None:
     """스스로 만든 차례를 책정보 파일 형식으로 — 사람이 PDF 를 보고 고쳐 _책정보 폴더에 넣으면 그것을 쓴다."""
     from core import remake_md
     entries = remake_md.parse_result(md)[0]
-    d = out / "_책정보_초안"
-    d.mkdir(exist_ok=True)
+    dst = work_draft(out, rel)
+    dst.parent.mkdir(parents=True, exist_ok=True)
     tail = lambda t: " -" if t[-1:].isdigit() else ""        # 끝 숫자를 쪽번호로 읽지 않게
     body = "\n".join("  " * (e["level"] - 1) + e["title"] + tail(e["title"]) for e in entries)
-    (d / f"{stem}.txt").write_text(
+    dst.write_text(
         f"책: \n저자: \n출처: 원본 PDF {pdf}\n\n차례: 자동으로 만든 초안 — PDF 차례 쪽을 보고 고친 뒤 _책정보 폴더로 옮기세요\n{body}\n",
         encoding="utf-8")
 
@@ -315,7 +412,7 @@ def correct(out: Path, rel: str, pdf: Path, md: str) -> tuple[str | None, dict, 
     if born := bool(layer and layer[0]):                  # 문자 인식보다 PDF 에 든 글자가 정확하다
         import md_remake as mr
         from core import page_store, pdf_text_layer as tl
-        read, meta = page_store.load(saved) if (saved := out / "_판독" / f"{rel.removesuffix('.md')}.json").exists() else ([], {})
+        read, meta = page_store.load(saved) if (saved := work_raw(out, rel)).exists() else ([], {})
         if mr.LAYER_NOTE in meta.get("notes", []):        # 깨진 글꼴을 되살리는 데 오래 걸린다 — 저장해 둔 것을 쓴다
             texts = {p.page_num: p.raw_text or "" for p in read}
         else:
@@ -323,7 +420,7 @@ def correct(out: Path, rel: str, pdf: Path, md: str) -> tuple[str | None, dict, 
             texts = {n: t for n, t in enumerate(info.pages, 1) if n not in info.garbled_pages}
         pages = mp.layer_pages(texts)
     else:
-        pages = mp.read_pages(pdf, out / "_판독" / f"{rel.removesuffix('.md')}.교정.json", out / STOP)
+        pages = mp.read_pages(pdf, work_proof(out, rel), out / STOP)
         if pages is None:
             return None, row, []
         born = mp.born_digital(pdf)
@@ -348,11 +445,11 @@ def improve_one(md_dir: Path, pdf_dir: Path, out: Path, rel: str, pdf_rel: str, 
     old, style = mc.read_md(md_path)
     row = {"시각": time.strftime("%Y-%m-%d %H:%M"), "MD": rel, "MD 폴더": str(md_dir), "방법": kind,
            "옛 지문": hashlib.sha256(old_bytes).hexdigest()}
-    total, mine = mc.pdf_pages(pdf), out / "_판독" / Path(rel).with_suffix(".json")
+    total, mine = mc.pdf_pages(pdf), work_raw(out, rel)
     raw = raw_file(out, rel)
     state = mc.raw_state(raw, pdf, total)["state"]
     if kind in (mc.LAYER, mc.REREAD) and state != "맞음":
-        part = mine.with_suffix(".판독중.json")                      # 다 읽은 뒤에만 판독 원문 이름으로 — 읽다 만 것을 쓰지 않게
+        part = out / WORK_DIR / f"{_rel_stem(rel)}.판독중.json"       # 다 읽은 뒤에만 판독 원문 이름으로 — 읽다 만 것을 쓰지 않게
         part.parent.mkdir(parents=True, exist_ok=True)
         # 글자층이 있는 PDF 는 reread_pdf 가 판독을 거부한다(말하는 습관을 바꿔라) — 글자층을 그대로 쓴다
         if (mr.read_layer if mc.layer(pdf) else rp.read_pages)(pdf, part, out / STOP) is None:
@@ -388,7 +485,7 @@ def improve_one(md_dir: Path, pdf_dir: Path, out: Path, rel: str, pdf_rel: str, 
     why += broke
     if not rep["from_info"] and (out / "_책정보" / f"{stem}.txt").exists():
         why.append("넣어 준 _책정보 파일에서 차례를 읽지 못함 — 첫 줄 '책:' 다음에 '차례:' 줄이 있어야 함")
-    dst = out / "새MD" / rel
+    dst = work_md(out, rel)
     dst.parent.mkdir(parents=True, exist_ok=True)
     data = mc.to_bytes(new, style)
     tmp = dst.with_name(dst.name + ".tmp")
@@ -399,7 +496,7 @@ def improve_one(md_dir: Path, pdf_dir: Path, out: Path, rel: str, pdf_rel: str, 
          "앞뒤 글": s["context"]} for s in typo_suspects.find(new)]
     fixed["사람이 볼 말"] = len(fixed[REVIEWS])
     if not rep["from_info"]:
-        write_draft(out, stem, new, pdf.name, b["missing"])
+        write_draft(out, rel, new, pdf.name, b["missing"])
     dim = [p.page_num for p in rep["pages"] if p.needs_review or (p.raw_text and p.confidence < 80)]
     return row | {
         "판정": mc.ASK if why else "합격", "까닭": " · ".join(why), "나쁜 점수 전": a["score"], "나쁜 점수 후": b["score"],
@@ -486,7 +583,7 @@ def ai_todo(out: Path) -> list[dict]:
     """합격했고, 판독과 견준 뒤 바뀌지 않았고, 아직 묻지 않은 책."""
     import md_swap
     return [r for r in last_rows(out).values() if r["판정"] == "합격" and r["교정"] == "함" and not r.get("AI 교정")
-            and (new := out / "새MD" / r["MD"]).exists() and md_swap.sha(new) == r["새 지문"]]
+            and (new := work_md(out, r["MD"])).exists() and md_swap.sha(new) == r["새 지문"]]
 
 
 def ai_page_todo(out: Path) -> list[dict]:
@@ -494,14 +591,14 @@ def ai_page_todo(out: Path) -> list[dict]:
     import md_swap
     return [r for r in last_rows(out).values() if r["교정"] == BORN and not r.get("AI 교정") and raw_file(out, r["MD"]).exists()
             and (r["판정"] == "합격" or r["판정"] == mc.ASK and TABLE_LESS in r["까닭"].split(" · "))
-            and (new := out / "새MD" / r["MD"]).exists() and md_swap.sha(new) == r["새 지문"]]
+            and (new := work_md(out, r["MD"])).exists() and md_swap.sha(new) == r["새 지문"]]
 
 
 def _bad_pages(out: Path, row: dict) -> list[dict]:
     import md_pages
     from core import page_store
     old = Path(row["MD 폴더"]) / row["MD"]
-    return md_pages.problems(mc.read_md(out / "새MD" / row["MD"])[0], page_store.load(raw_file(out, row["MD"]))[0],
+    return md_pages.problems(mc.read_md(work_md(out, row["MD"]))[0], page_store.load(raw_file(out, row["MD"]))[0],
                              mc.read_md(old)[0] if old.exists() else "")
 
 
@@ -509,7 +606,7 @@ def _page_apply(out: Path, row: dict, items: list[dict], got: list[dict]) -> str
     """고른 줄로 표·문단을 만들어 넣고 목록·점검표를 맞춘다 → 화면에 보일 말."""
     import md_pages
     import md_swap
-    path, book = out / "새MD" / row["MD"], (row["MD"], row["MD 폴더"])
+    path, book = work_md(out, row["MD"]), (row["MD"], row["MD 폴더"])
     if md_swap.sha(path) != row["새 지문"]:
         return "그 사이 새 MD 가 바뀌어 그대로 둠"
     text, style = mc.read_md(path)
@@ -569,14 +666,14 @@ def ai_pages(out: Path, count: int = 0) -> None:
 
 
 def _suspects(out: Path, rel: str) -> list[dict]:
-    saved = json.loads((out / "_판독" / f"{rel.removesuffix('.md')}.교정.json").read_text(encoding="utf-8"))
-    return mp.suspects(mc.read_md(out / "새MD" / rel)[0], saved["pages"])
+    saved = json.loads(work_proof(out, rel).read_text(encoding="utf-8"))
+    return mp.suspects(mc.read_md(work_md(out, rel))[0], saved["pages"])
 
 
 def _ai_apply(out: Path, row: dict, picks: list[dict]) -> str:
     """고른 글자를 새 MD 에 넣고 목록·점검표를 맞춘다 → 화면에 보일 말."""
     import md_swap
-    path, book = out / "새MD" / row["MD"], (row["MD"], row["MD 폴더"])
+    path, book = work_md(out, row["MD"]), (row["MD"], row["MD 폴더"])
     if md_swap.sha(path) != row["새 지문"]:
         return "그 사이 새 MD 가 바뀌어 그대로 둠"
     text, style = mc.read_md(path)
@@ -680,7 +777,7 @@ def ready(out: Path) -> list[dict]:
     import md_swap
     rows = []
     for r in last_rows(out).values():
-        old, new = Path(r["MD 폴더"]) / r["MD"], out / "새MD" / r["MD"]
+        old, new = Path(r["MD 폴더"]) / r["MD"], work_md(out, r["MD"])
         if r["판정"] == "합격" and old.exists() and new.exists() and md_swap.sha(old) == r["옛 지문"] and md_swap.sha(new) == r["새 지문"]:
             rows.append(r)
     return rows
@@ -696,16 +793,23 @@ def replace(out: Path, names: list[str], stage_root: Path | None = None) -> int:
     for n, name in enumerate(names, 1):
         r = can.get(name)
         log = {**(r or {}), "MD": name, "시각": time.strftime("%Y-%m-%d %H:%M")}
+        removed, locked = 0, []
         try:
             if r is None:
                 raise md_swap.SwapError("합격한 책이 아니거나, 판정한 뒤에 파일이 바뀌었습니다")
-            got = md_swap.swap(Path(r["MD 폴더"]) / name, out / "새MD" / name, r["옛 지문"], r["새 지문"], stage / str(n))
+            got = md_swap.swap(Path(r["MD 폴더"]) / name, work_md(out, name), r["옛 지문"], r["새 지문"], stage / str(n))
+            removed, locked = cleanup_book(out, name)
             log |= {"결과": "교체", "까닭": "", "휴지통의 옛 MD 이름": got["copy"], "휴지통 파일": got["bin"]}
         except (md_swap.SwapError, OSError) as e:
             failed += 1
             log |= {"결과": "교체 안 함", "까닭": str(e)}
         append_csv(out / SWAPS, SWAP_COLS, log)
-        print(f"[{n}/{len(names)}] {log['결과']} · {name}" + (f" — {log['까닭']}" if log["까닭"] else ""), flush=True)
+        extra = f" — {log['까닭']}" if log["까닭"] else ""
+        if log["결과"] == "교체" and removed:
+            extra += f" (작업 파일 {removed}개 정리)"
+        print(f"[{n}/{len(names)}] {log['결과']} · {name}{extra}", flush=True)
+        if log["결과"] == "교체" and locked:
+            print(f"⚠ 정리 못 한 임시 파일: {', '.join(locked)}", flush=True)
     for d in sorted(stage.glob("*"), reverse=True) if stage.exists() else []:
         if not any(d.iterdir()):
             d.rmdir()
@@ -754,7 +858,12 @@ def main(argv: list[str] | None = None) -> int:
         if a.목록 is None:
             raise SystemExit("교체할 책 목록 파일을 지정하세요(--목록)")
         names = [x for x in a.목록.read_text(encoding="utf-8-sig").splitlines() if x.strip()]
-        return 1 if replace(out, names) else 0
+        failed = replace(out, names)
+        listing = a.목록.resolve()
+        if listing.name == "_교체할책.txt" and listing.parent in (out, out / WORK_DIR):
+            listing.unlink(missing_ok=True)
+            _prune_empty(listing.parent, out)
+        return 1 if failed else 0
 
 
 if __name__ == "__main__":

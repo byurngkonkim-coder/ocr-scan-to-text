@@ -91,10 +91,10 @@ def shelf(tmp_path, monkeypatch):
     out, src = mb.prepare(tmp_path / "결과"), tmp_path / "책"
     src.mkdir()
     (src / "가.md").write_text(NL.join(["[p.5]", "| 가 | 나 |", "|---|---|", "| 1 | 2 |", ""]), encoding="utf-8")
-    md = out / "새MD" / "가.md"
-    md.parent.mkdir(exist_ok=True)
+    md = mb.work_md(out, "가.md")
+    md.parent.mkdir(parents=True, exist_ok=True)
     md.write_text(FLAT, encoding="utf-8")
-    page_store.save(out / "_판독" / "가.json", [page(5, RAW), page(6, ["다음 쪽 글이다"])], {})
+    page_store.save(mb.work_raw(out, "가.md"), [page(5, RAW), page(6, ["다음 쪽 글이다"])], {})
     mb.append_csv(out / mb.LOG, mb.LOG_COLS, {"시각": "2026-12-27 10:00", "MD": "가.md", "MD 폴더": str(src), "판정": mc.ASK, "까닭": mb.TABLE_LESS,
                                               "교정": mb.BORN, "옛 지문": md_swap.sha(src / "가.md"), "새 지문": md_swap.sha(md)})
     monkeypatch.setattr(ma, "ready", lambda: "")
@@ -107,11 +107,11 @@ def test_book_held_back_for_its_table_passes_once_the_table_is_back(shelf, monke
     assert mb.main(["AI교정", "--out", str(shelf)]) == 0
     row = next(iter(mb.last_rows(shelf).values()))
     assert len(asked) == 1 and row["판정"] == "합격" and row["까닭"] == "" and row["AI 교정"]
-    assert "| 1 | 마17:21 |" in (shelf / "새MD" / "가.md").read_text(encoding="utf-8")
+    assert "| 1 | 마17:21 |" in mb.work_md(shelf, "가.md").read_text(encoding="utf-8")
     assert mb.read_csv(shelf / mb.FIXES)[0]["종류"] == "표" and mb.ai_page_todo(shelf) == []
 
 
 def test_no_answer_leaves_the_book_for_next_time(shelf, monkeypatch):
     monkeypatch.setattr(ma, "_talk", lambda text: "모르겠습니다")
     mb.ai_pages(shelf)
-    assert (shelf / "새MD" / "가.md").read_text(encoding="utf-8") == FLAT and len(mb.ai_page_todo(shelf)) == 1
+    assert mb.work_md(shelf, "가.md").read_text(encoding="utf-8") == FLAT and len(mb.ai_page_todo(shelf)) == 1

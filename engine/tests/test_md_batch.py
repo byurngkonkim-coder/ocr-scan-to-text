@@ -163,7 +163,7 @@ def test_pdf_pairing_prefers_header_name_and_refuses_ambiguity(tmp_path):
 
 def test_mixed_folder_and_subfolders_but_not_output(tmp_path):
     out = tmp_path / "03_MD개선"
-    for n in ("가.md", "하위/나.md", "_의심목록/다.md", "03_MD개선/새MD/라.md"):
+    for n in ("가.md", "하위/나.md", "_의심목록/다.md", "03_MD개선/_작업중/라.md"):
         (tmp_path / n).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / n).write_text("x", encoding="utf-8")
     assert [p.name for p in mc.list_books(tmp_path, out)] == ["가.md", "나.md"]
@@ -696,14 +696,15 @@ def log_row(md_dir, name, verdict, old, new):
 
 def test_only_passed_and_unchanged_books_can_be_replaced(tmp_path, monkeypatch):
     out, src = mb.prepare(tmp_path / "결과"), tmp_path / "책"
-    (out / "새MD").mkdir()
+    (out / mb.WORK_DIR).mkdir()
     src.mkdir()
     for n, v in (("가.md", "합격"), ("나.md", "확인 필요"), ("다.md", "합격"), ("라.md", "합격")):
         (src / n).write_text("옛 " + n, encoding="utf-8")
-        (out / "새MD" / n).write_text("새 " + n, encoding="utf-8")
-        mb.append_csv(out / mb.LOG, mb.LOG_COLS, log_row(src, n, v, src / n, out / "새MD" / n))
+        new_p = mb.work_md(out, n)
+        new_p.write_text("새 " + n, encoding="utf-8")
+        mb.append_csv(out / mb.LOG, mb.LOG_COLS, log_row(src, n, v, src / n, new_p))
     (src / "다.md").write_text("사용자가 그 뒤에 고침", encoding="utf-8")
-    mb.append_csv(out / mb.LOG, mb.LOG_COLS, log_row(src, "라.md", "확인 필요", src / "라.md", out / "새MD" / "라.md"))   # 다시 했더니 불합격
+    mb.append_csv(out / mb.LOG, mb.LOG_COLS, log_row(src, "라.md", "확인 필요", src / "라.md", mb.work_md(out, "라.md")))   # 다시 했더니 불합격
     assert [r["MD"] for r in mb.ready(out)] == ["가.md"]
     seen = []
     monkeypatch.setattr(md_swap, "swap", lambda old, *a, **k: seen.append(old.name) or {"bin": "", "copy": ""})
@@ -769,8 +770,8 @@ def test_info_file_that_cannot_be_read_is_reported(tmp_path, monkeypatch):
     d.save(tmp_path / "가.pdf")
     (tmp_path / "가.md").write_text("글", encoding="utf-8")
     out = mb.prepare(tmp_path / "결과")
-    (out / "_판독").mkdir()
-    page_store.save(out / "_판독" / "가.json", pages, {"source": "가.pdf", "total_pages": 2})
+    mb.work_raw(out, "가.md").parent.mkdir(parents=True, exist_ok=True)
+    page_store.save(mb.work_raw(out, "가.md"), pages, {"source": "가.pdf", "total_pages": 2})
     go = lambda: mb.improve_one(tmp_path, tmp_path, out, "가.md", "가.pdf", mc.REMAKE)
     assert go()["판정"] == "합격" and go()["빈 쪽으로 넘긴 쪽"] == "2"
     (out / "_책정보").mkdir()
@@ -788,7 +789,7 @@ def test_draft_info_file_reads_back_as_same_toc(tmp_path):
     import reprocess_book as rb
     md = book("# 차례", "", "- 1장 리더", "  - 매뉴얼 30", "", "[p.1]", "글")
     mb.write_draft(tmp_path, "책", md, "책.pdf", [])
-    got = rb.read_book_info(tmp_path / "_책정보_초안" / "책.txt")["toc"]
+    got = rb.read_book_info(mb.work_draft(tmp_path, "책"))["toc"]
     assert [(e["level"], e["title"], e["page"]) for e in got] == [(1, "1장 리더", None), (2, "매뉴얼 30", None)]
 
 
@@ -805,7 +806,8 @@ def test_pdf_with_text_is_spaced_from_its_text_without_reading_pictures(tmp_path
     monkeypatch.setattr(mb.mc, "layer", lambda pdf: (True, 0))
     monkeypatch.setattr(tl, "analyze", lambda pdf, repair: never() if repair else SimpleNamespace(pages=[line], garbled_pages=[]))
     assert line in mb.correct(tmp_path, "책.md", tmp_path / "책.pdf", md)[0]          # 저장해 둔 글이 없으면 PDF 에서
-    page_store.save(tmp_path / "_판독" / "책.json", [page(1, line)], {"notes": [mr.LAYER_NOTE]})
+    mb.work_raw(tmp_path, "책.md").parent.mkdir(parents=True, exist_ok=True)
+    page_store.save(mb.work_raw(tmp_path, "책.md"), [page(1, line)], {"notes": [mr.LAYER_NOTE]})
     monkeypatch.setattr(tl, "analyze", never)
     new, row, why = mb.correct(tmp_path, "책.md", tmp_path / "책.pdf", md)
     assert line in new and row["교정"] == mb.BORN and row["고친 글자"] == 0 and not why
@@ -835,3 +837,103 @@ def test_improve_does_not_stall_after_ten_books_per_worker(tmp_path, monkeypatch
     run.start()
     run.join(90)                                        # 끝나면 바로 빠져나온다
     assert not run.is_alive() and len(mb.read_csv(tmp_path / "out" / mb.LOG)) == 11
+
+
+def test_replace_cleans_up_work_files_and_empty_dirs_but_preserves_uploads_and_failed_books(tmp_path, monkeypatch):
+    out, src, uploads = mb.prepare(tmp_path / "결과"), tmp_path / "책", tmp_path / "uploads"
+    uploads.mkdir()
+    orig_raw = uploads / "가_쪽원문.json"
+    orig_raw.write_text("원본 판독", encoding="utf-8")
+    monkeypatch.setattr(mb, "UPLOADS", uploads)
+    (out / "_책정보").mkdir()
+    user_info = out / "_책정보" / "가.txt"
+    user_info.write_text("책: 가", encoding="utf-8")
+
+    # 1) 하위 폴더 책(성공) + 실패할 책
+    sub_rel, fail_rel = "하위/가.md", "나.md"
+    for rel in (sub_rel, fail_rel):
+        old_p = src / rel
+        old_p.parent.mkdir(parents=True, exist_ok=True)
+        old_p.write_text("옛 " + rel, encoding="utf-8")
+        for p, t in (
+            (mb.work_md(out, rel), "새 " + rel),
+            (mb.work_raw(out, rel), "{}"),
+            (mb.work_proof(out, rel), "{}"),
+            (mb.work_draft(out, rel), "초안"),
+        ):
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(t, encoding="utf-8")
+        mb.append_csv(out / mb.LOG, mb.LOG_COLS, log_row(src, rel, "합격", old_p, mb.work_md(out, rel)))
+
+    def fake_swap(old, new, old_sha, new_sha, stage):
+        if old.name == "나.md":
+            raise md_swap.SwapError("테스트 실패")
+        return {"bin": "bin", "copy": "copy"}
+
+    monkeypatch.setattr(md_swap, "swap", fake_swap)
+    monkeypatch.setattr(mb.Path, "home", staticmethod(lambda: tmp_path))
+    assert mb.replace(out, [sub_rel, fail_rel], tmp_path) == 1
+
+    # 성공한 책의 작업 파일과 빈 하위 폴더는 삭제됨
+    for p in (mb.work_md(out, sub_rel), mb.work_raw(out, sub_rel), mb.work_proof(out, sub_rel), mb.work_draft(out, sub_rel)):
+        assert not p.exists()
+    assert not (out / mb.WORK_DIR / "하위").exists()
+    # 실패한 책의 작업 파일은 유지됨
+    for p in (mb.work_md(out, fail_rel), mb.work_raw(out, fail_rel), mb.work_proof(out, fail_rel), mb.work_draft(out, fail_rel)):
+        assert p.exists()
+    # 원본 uploads, _책정보, CSV 기록 유지
+    assert orig_raw.exists() and user_info.exists() and (out / mb.LOG).exists() and (out / mb.SWAPS).exists()
+
+    # 2) 마지막 책을 main(["교체", ...]) 로 교체하면 _교체할책.txt 와 빈 _작업중/ 도 삭제됨
+    monkeypatch.setattr(md_swap, "swap", lambda *a, **k: {"bin": "bin", "copy": "copy"})
+    listing = out / mb.WORK_DIR / "_교체할책.txt"
+    listing.write_text(fail_rel + NL, encoding="utf-8")
+    assert mb.main(["교체", "--out", str(out), "--목록", str(listing)]) == 0
+    assert not listing.exists() and not (out / mb.WORK_DIR).exists()
+    assert orig_raw.exists() and user_info.exists() and (out / mb.LOG).exists() and (out / mb.SWAPS).exists()
+
+
+def test_replace_keeps_swap_success_when_temp_file_unlink_fails(tmp_path, monkeypatch):
+    out, src = mb.prepare(tmp_path / "결과"), tmp_path / "책"
+    src.mkdir()
+    old_p = src / "가.md"
+    old_p.write_text("옛", encoding="utf-8")
+    new_p = mb.work_md(out, "가.md")
+    new_p.parent.mkdir(parents=True, exist_ok=True)
+    new_p.write_text("새", encoding="utf-8")
+    mb.append_csv(out / mb.LOG, mb.LOG_COLS, log_row(src, "가.md", "합격", old_p, new_p))
+    monkeypatch.setattr(md_swap, "swap", lambda *a, **k: {"bin": "bin", "copy": "copy"})
+
+    orig_unlink = Path.unlink
+
+    def locked_unlink(self, missing_ok=False):
+        if self == new_p:
+            raise PermissionError("열려 있음")
+        return orig_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", locked_unlink)
+    assert mb.replace(out, ["가.md"], tmp_path) == 0
+    assert mb.read_csv(out / mb.SWAPS)[-1]["결과"] == "교체"
+    assert new_p.exists()
+
+
+def test_migrate_legacy_consolidates_old_folders_into_work_dir(tmp_path):
+    out = tmp_path / "결과"
+    legacy_files = {
+        out / "새MD" / "가.md": "새md",
+        out / "_판독" / "가.json": "raw",
+        out / "_판독" / "가.교정.json": "proof",
+        out / "_책정보_초안" / "가.txt": "draft",
+    }
+    for p, content in legacy_files.items():
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+
+    moved = mb.migrate_legacy(out)
+    assert moved == 4
+    assert mb.work_md(out, "가.md").read_text(encoding="utf-8") == "새md"
+    assert mb.work_raw(out, "가.md").read_text(encoding="utf-8") == "raw"
+    assert mb.work_proof(out, "가.md").read_text(encoding="utf-8") == "proof"
+    assert mb.work_draft(out, "가.md").read_text(encoding="utf-8") == "draft"
+    for name in ("새MD", "_판독", "_책정보_초안"):
+        assert not (out / name).exists()
